@@ -2138,6 +2138,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-lzxpress"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e78de2a1e054da285ce9383e8cbc962d4a2d35adfa204fd6710d803a4bc5564"
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2747,6 +2753,7 @@ dependencies = [
  "mimalloc",
  "rayon",
  "regex",
+ "rust-lzxpress",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -2755,6 +2762,7 @@ dependencies = [
  "snap",
  "thiserror 2.0.20",
  "ureq",
+ "xpress-huffman",
  "xz2",
  "yara-x",
  "zip",
@@ -3276,6 +3284,12 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
 ]
+
+[[package]]
+name = "xpress-huffman"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ca9e40826ae2b2be66854381e4f5d4745aed3c295d7977ccfe8f405bc992b8f"
 
 [[package]]
 name = "xz2"

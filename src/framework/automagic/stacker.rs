@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::error::{Result, VolatilityError};
 use crate::framework::layers::physical::FileLayer;
 use crate::framework::layers::{
-    avml, crash, elf, lime, qemu, vmware, xen, DataLayer, LayerContainer,
+    avml, crash, elf, hiber, lime, qemu, vmware, xen, DataLayer, LayerContainer,
 };
 
 /// How many times a format may be stacked before we conclude something is
@@ -129,6 +129,7 @@ fn try_stack_one(layers: &LayerContainer, base: &str) -> Option<(String, Option<
     // Ordered so that formats with strong magic numbers are tried first. A raw
     // image matches nothing and ends the loop.
     let attempts: Vec<(&str, fn(&LayerContainer, &str, &str) -> Result<Arc<dyn DataLayer>>)> = vec![
+        ("hiber", stack_hiber),
         ("elf", stack_elf),
         // A Xen dump is an ELF file whose sections, not program headers,
         // describe its pages, so it is tried once the plain ELF layer has
@@ -158,6 +159,10 @@ fn try_stack_one(layers: &LayerContainer, base: &str) -> Option<(String, Option<
         }
     }
     None
+}
+
+fn stack_hiber(layers: &LayerContainer, name: &str, base: &str) -> Result<Arc<dyn DataLayer>> {
+    Ok(Arc::new(hiber::HiberLayer::build(layers, name, base)?))
 }
 
 fn stack_elf(layers: &LayerContainer, name: &str, base: &str) -> Result<Arc<dyn DataLayer>> {

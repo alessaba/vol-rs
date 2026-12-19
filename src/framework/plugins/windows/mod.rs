@@ -57,6 +57,10 @@ pub mod strings;
 pub mod pe_symbols;
 pub mod consoles;
 pub mod netstat;
+pub mod hibernation;
+pub mod objtypescan;
+pub mod bioskbd;
+pub mod iehistory;
 pub mod windowstations;
 pub mod vadyarascan;
 
@@ -133,6 +137,11 @@ pub fn register(registry: &mut PluginRegistry) {
     registry.add(Arc::new(consoles::Consoles));
     registry.add(Arc::new(consoles::CmdScan));
     registry.add(Arc::new(netstat::NetStat));
+    registry.add(Arc::new(hibernation::Info));
+    registry.add(Arc::new(hibernation::Dump));
+    registry.add(Arc::new(objtypescan::ObjTypeScan));
+    registry.add(Arc::new(bioskbd::BiosKbd));
+    registry.add(Arc::new(iehistory::IEHistory));
     registry.add(Arc::new(windowstations::WindowStations));
     registry.add(Arc::new(windowstations::Desktops));
     registry.add(Arc::new(windowstations::Windows));

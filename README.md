@@ -158,6 +158,24 @@ These are deliberate, and will not change:
 * The line in `--help` naming the cache directory names this port's own cache.
 * `windows.callbacks` leaves out the shutdown notifications it cannot parse. On a 64-bit image the Python version runs no check on them at all, so it reports two entries on the Windows 11 capture that are ntoskrnl's own instruction bytes rather than callbacks, marked as unparsed.
 
+## Beyond the reference: what Volatility 2 had
+
+A few of Volatility 2's features never made it into Volatility 3. This port
+keeps them:
+
+| Feature | How |
+|---|---|
+| Windows hibernation files (64-bit Windows 8 - 11) | `-f hiberfil.sys` stacks a hibernation layer automatically, so every plugin reads the hibernated memory directly. `windows.hibernation.Info` reports the header and layout, and `windows.hibernation.Dump` writes the memory out as a raw image. Raw, plain LZ77 and LZ77+Huffman sets are all decoded in-process. Files with 2048-byte pages (32-bit Windows) are refused. |
+| `objtypescan` | `windows.objtypescan.ObjTypeScan` lists the kernel's `_OBJECT_TYPE` objects from its type table. |
+| `bioskbd` | `windows.bioskbd.BiosKbd` reads the BIOS keyboard buffer. |
+| `iehistory` | `windows.iehistory.IEHistory` recovers Internet Explorer cache and history records, with `--leak` and `--redr` for deleted and redirected ones. |
+
+Not carried over yet: the pagefile (swap) layer, the plugins that need win32k
+GUI types (`clipboard`, `notepad`), `shellbags`, `evtlogs`, the XP-era
+network scanners (`connections`, `connscan`, `sockscan`, `sockets`),
+`vboxinfo`, `vmwareinfo`, `hpakinfo`, `raw2dmp`, `win10cookie`, and the
+HPAK and FireWire address spaces.
+
 ## Not reproducible
 
 Nothing here can match, because the output is not the same twice even from one tool:

@@ -24,6 +24,7 @@ pub mod avml;
 pub mod scanners;
 pub mod registry;
 pub mod xen;
+pub mod hiber;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
