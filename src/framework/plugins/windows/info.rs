@@ -203,7 +203,7 @@ fn layer_depths(context: &Arc<Context>, name: &str) -> Vec<(usize, String)> {
 
 /// Returns the KDDEBUGGER_DATA64 structure for a kernel, if this kernel
 /// carries one that reads.
-fn debugger_data_block(context: &Arc<Context>, kernel: &Module) -> Option<Object> {
+pub(crate) fn debugger_data_block(context: &Arc<Context>, kernel: &Module) -> Option<Object> {
     // The kernel names where the block sits but does not always describe its
     // shape, so the description that ships with the tool is used instead.
     context.ensure_table("kdbg", "windows", "kdbg").ok()?;
@@ -238,7 +238,7 @@ fn read_string(object: &Object, member: &str, length: usize) -> Option<String> {
 }
 
 /// Returns the _KUSER_SHARED_DATA structure for a kernel.
-fn shared_user_data(context: &Arc<Context>, kernel: &Module) -> Result<Object> {
+pub(crate) fn shared_user_data(context: &Arc<Context>, kernel: &Module) -> Result<Object> {
     let pointer_size = context
         .symbol_space
         .table(&kernel.symbol_table_name)
@@ -256,13 +256,19 @@ fn shared_user_data(context: &Arc<Context>, kernel: &Module) -> Result<Object> {
     Ok(context.object_from_template(template, &kernel.layer_name, address))
 }
 
-/// The system time the shared page records.
-fn shared_system_time(shared: &Object) -> Option<String> {
+/// The system time the shared page records, as the raw FILETIME value.
+pub(crate) fn shared_system_time_raw(shared: &Object) -> Option<u64> {
     let time = shared.member("SystemTime").ok()?;
     // The value is written in two halves and read back the same way.
     let low = time.member("LowPart").and_then(|part| part.as_u64()).ok()?;
     let high = time.member("High1Time").and_then(|part| part.as_u64()).ok()?;
-    let when = crate::framework::renderers::conversion::wintime_to_datetime((high << 32) | low)?;
+    Some((high << 32) | low)
+}
+
+/// The system time the shared page records.
+fn shared_system_time(shared: &Object) -> Option<String> {
+    let when =
+        crate::framework::renderers::conversion::wintime_to_datetime(shared_system_time_raw(shared)?)?;
     Some(when.format("%Y-%m-%d %H:%M:%S%:z").to_string())
 }
 

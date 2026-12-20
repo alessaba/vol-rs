@@ -173,6 +173,8 @@ keeps them:
 | `connections`, `connscan`, `sockscan`, `sockets` | XP and Server 2003 network artifacts restored: `windows.connections.Connections` and `windows.sockets.Sockets` walk the active `tcpip.sys` tables, while `windows.connscan.ConnScan` and `windows.sockscan.SockScan` scan the `TCPT` and `TCPA` pools (with virtual/start/length scan options). The x86/x64 structure layouts ship as bundled ISF tables. |
 | `clipboard` | `windows.clipboard.Clipboard` reports each session's window-station clipboard formats and correlations with the `Uscb` `tagCLIPDATA` allocations found in the pool (small and big pools), reading the actual copied bytes. Uses the bundled x64 GUI tables with a Win11 24H2/25H2 layout fallback; x86 GUI sessions are not supported. |
 | `notepad` | `windows.notepad.Notepad` extracts text from running `notepad.exe` processes. On XP/2003 x86 it walks the process heap when the kernel symbols describe it; otherwise it scans private read/write VADs for plausible UTF-16LE runs, so results are candidate edit-buffer text rather than proof of the visible control. |
+| `evtlogs` | `windows.evtlogs.EvtLogs` recovers classic XP/2003 event-log records from `.evt` files mapped in `services.exe`, reporting TimeWritten, LogFile, ComputerName, SID, Source, EventID and EventType; `--save-evt` and `--dump-dir` also write raw `.evt` and pipe-delimited text dumps. |
+| `raw2dmp` | `windows.raw2dmp.Raw2Dmp` converts a physical memory image into a full WinDbg crash dump (x86 or x64) using the kernel's DTB, KDBG, `_DBGKD_GET_VERSION64` and physical memory runs. The dump is accepted by the crash layer; on 64-bit Windows 8+ kernels whose KDBG is encoded by default the block cannot be read and conversion is refused, and KPCR context segment patching is not performed. |
 
 Paged-out pages can be read from swap files supplied with
 `--single-swap-locations`. The page-file number, allocated and swizzle bit
@@ -183,8 +185,8 @@ absent. When a kernel uses the swizzle bit but the mask cannot be read,
 unswizzled 64-bit entries are left unresolved rather than read from the wrong
 offset. Reads inside a swapped page keep their offset within the page.
 
-Not carried over yet: `evtlogs`, `vboxinfo`, `vmwareinfo`, `hpakinfo`,
-`raw2dmp`, `win10cookie`, and the HPAK and FireWire address spaces.
+Not carried over yet: `vboxinfo`, `vmwareinfo`, `hpakinfo`,
+`win10cookie`, and the HPAK and FireWire address spaces.
 
 ## Not reproducible
 

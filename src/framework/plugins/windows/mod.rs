@@ -69,6 +69,8 @@ pub mod windowstations;
 pub mod clipboard;
 pub mod notepad;
 pub mod vadyarascan;
+pub mod raw2dmp;
+pub mod evtlogs;
 
 use std::sync::Arc;
 
@@ -158,6 +160,8 @@ pub fn register(registry: &mut PluginRegistry) {
     registry.add(Arc::new(clipboard::Clipboard));
     registry.add(Arc::new(notepad::Notepad));
     registry.add(Arc::new(vadyarascan::VadYaraScan));
+    registry.add(Arc::new(raw2dmp::Raw2Dmp));
+    registry.add(Arc::new(evtlogs::EvtLogs));
 }
 
 use crate::error::{Result, VolatilityError};

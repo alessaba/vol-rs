@@ -108,7 +108,7 @@ impl Plugin for GetSids {
 /// Each profile is a subkey named after the account's identifier, holding the
 /// path of that account's profile directory. The last part of the path is the
 /// name a person would recognise.
-fn user_names(
+pub(crate) fn user_names(
     context: &Arc<Context>,
     kernel: &Module,
 ) -> Result<std::collections::HashMap<String, String>> {

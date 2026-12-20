@@ -149,7 +149,6 @@ impl Plugin for Clipboard {
             };
             excluded.insert(p_clip_base);
             resolved.push(StationClipboard {
-                layer: station.layer_name().to_string(),
                 name,
                 session,
                 entries,
@@ -302,7 +301,6 @@ struct ClipDataHeader {
 
 /// A station whose clipboard formats were read successfully.
 struct StationClipboard {
-    layer: String,
     name: String,
     session: u64,
     entries: Vec<ClipEntry>,

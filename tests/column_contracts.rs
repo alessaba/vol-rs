@@ -1215,6 +1215,19 @@ const EXPECTED: &[(&str, &[&str])] = &[
             "Volatile",
         ],
     ),
+    (
+        "windows.evtlogs.EvtLogs",
+        &[
+            "TimeWritten",
+            "LogFile",
+            "ComputerName",
+            "SID",
+            "Source",
+            "EventID",
+            "EventType",
+        ],
+    ),
+    ("windows.raw2dmp.Raw2Dmp", &["Status"]),
 ];
 
 #[test]
