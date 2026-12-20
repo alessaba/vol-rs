@@ -13,13 +13,16 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::framework::automagic::DetectedOs;
 use crate::framework::automagic::image_cache;
 use crate::framework::automagic::pdbscan;
-use crate::framework::automagic::DetectedOs;
 use crate::framework::context::{ConfigValue, Context, Module};
-use crate::framework::layers::intel::{IntelLayer, WINDOWS_INTEL, WINDOWS_INTEL_32E, WINDOWS_INTEL_PAE};
 use crate::framework::layers::DataLayer;
-use crate::framework::symbols::intermed::{create_table, SymbolFinder, SymbolLocation};
+use crate::framework::layers::intel::{
+    IntelLayer, SoftwarePteLayout, WINDOWS_INTEL, WINDOWS_INTEL_32E, WINDOWS_INTEL_PAE,
+};
+use crate::framework::objects::template::Template;
+use crate::framework::symbols::intermed::{SymbolFinder, SymbolLocation, create_table};
 
 const PAGE_SIZE: usize = 0x1000;
 
@@ -334,7 +337,10 @@ pub fn find_dtb(context: &Arc<Context>, layer_name: &str) -> Result<Option<(u64,
                 continue;
             };
             let probe = crate::framework::layers::intel::IntelLayer::new(
-                "IntelHelper", layer_name, dtb, config,
+                "IntelHelper",
+                layer_name,
+                dtb,
+                config,
             );
             if !looks_like_windows(context, &probe) {
                 log::debug!(
@@ -400,9 +406,8 @@ pub fn detect(
         });
     // A known base still has to say which paging it is for, and one that
     // matches none of them is not believed.
-    let declared = known.and_then(|dtb| {
-        paging_at(context, physical_layer, dtb).map(|kind| (dtb, kind))
-    });
+    let declared =
+        known.and_then(|dtb| paging_at(context, physical_layer, dtb).map(|kind| (dtb, kind)));
 
     let found = match declared {
         Some(found) => Some(found),
@@ -553,22 +558,30 @@ pub fn detect(
     // A PDB records each symbol's offset within the image, so the module
     // carries where that image is loaded and every symbol is read from there.
     let module_name = "kernel".to_string();
-    context.add_module(Module::new(
+    let kernel_module = context.add_module(Module::new(
         &module_name,
         &table_name,
         &layer_name,
         found.virtual_offset,
     ));
+    // How the kernel describes a paged-out page in a software PTE is read
+    // from its symbols now that they are loaded, and kept on the layer.
+    let pte_layout = software_pte_layout(context, &kernel_module);
+    if pte_layout != SoftwarePteLayout::default() {
+        if let Ok(layer) = context.layers.get(&layer_name) {
+            if let Some(intel) = layer.as_any().downcast_ref::<IntelLayer>() {
+                intel.set_software_pte_layout(pte_layout);
+            }
+        }
+        log::debug!("Windows software PTE layout: {pte_layout:?}");
+    }
     // Every symbol is read from this address, so a configuration written
     // afterwards carries it and the next run does not have to find it again.
     context.config.set(
         "automagic.kernel_virtual_offset",
         ConfigValue::Int(found.virtual_offset as i64),
     );
-    log::info!(
-        "Windows kernel module built at {:#x}",
-        found.virtual_offset
-    );
+    log::info!("Windows kernel module built at {:#x}", found.virtual_offset);
 
     // Write down where the kernel was, so the next run over the same file
     // looks there first. A run that only confirmed what was already written
@@ -614,6 +627,7 @@ pub fn detect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framework::symbols::isf::IsfFile;
 
     /// A page whose entry at `index` points back at the page itself.
     fn self_referential_page(page_address: u64, index: usize, entry_size: usize) -> Vec<u8> {
@@ -666,6 +680,189 @@ mod tests {
         let page = self_referential_page(0, 0x1ED, 8);
         assert_eq!(TEST_64.check(&page, 0), None);
     }
+
+    const PTE_ISF: &str = r#"{
+        "metadata": {"format": "6.2.0"},
+        "base_types": {
+            "pointer": {"size": 8, "signed": false, "kind": "int", "endian": "little"},
+            "unsigned long": {"size": 4, "signed": false, "kind": "int", "endian": "little"},
+            "unsigned long long": {"size": 8, "signed": false, "kind": "int", "endian": "little"}
+        },
+        "user_types": {
+            "_MMPTE_SOFTWARE": {"kind": "struct", "size": 8, "fields": {
+                "PageFileLow": {"offset": 0, "type": {"kind": "bitfield", "bit_position": 12, "bit_length": 4, "type": {"kind": "base", "name": "unsigned long"}}},
+                "PageFileAllocated": {"offset": 0, "type": {"kind": "bitfield", "bit_position": 2, "bit_length": 1, "type": {"kind": "base", "name": "unsigned long"}}},
+                "SwizzleBit": {"offset": 0, "type": {"kind": "bitfield", "bit_position": 4, "bit_length": 1, "type": {"kind": "base", "name": "unsigned long"}}}
+            }},
+            "_MI_HARDWARE_STATE": {"kind": "struct", "size": 16, "fields": {
+                "InvalidPteMask": {"offset": 8, "type": {"kind": "base", "name": "unsigned long long"}}
+            }},
+            "_MI_SYSTEM_INFORMATION": {"kind": "struct", "size": 16, "fields": {
+                "Hardware": {"offset": 0, "type": {"kind": "struct", "name": "_MI_HARDWARE_STATE"}}
+            }}
+        },
+        "enums": {},
+        "symbols": {"MiState": {"address": 256}, "MiInvalidPteMask": {"address": 512}}
+    }"#;
+
+    const PTE_ISF_GLOBAL: &str = r#"{
+        "metadata": {"format": "6.2.0"},
+        "base_types": {
+            "pointer": {"size": 8, "signed": false, "kind": "int", "endian": "little"},
+            "unsigned long": {"size": 4, "signed": false, "kind": "int", "endian": "little"},
+            "unsigned long long": {"size": 8, "signed": false, "kind": "int", "endian": "little"}
+        },
+        "user_types": {
+            "_MMPTE_SOFTWARE": {"kind": "struct", "size": 8, "fields": {
+                "PageFileLow": {"offset": 0, "type": {"kind": "bitfield", "bit_position": 12, "bit_length": 4, "type": {"kind": "base", "name": "unsigned long"}}},
+                "SwizzleBit": {"offset": 0, "type": {"kind": "bitfield", "bit_position": 4, "bit_length": 1, "type": {"kind": "base", "name": "unsigned long"}}}
+            }}
+        },
+        "enums": {},
+        "symbols": {"MiInvalidPteMask": {"address": 512}}
+    }"#;
+
+    fn pte_context(isf: &str, memory: Vec<u8>) -> (Arc<Context>, Arc<Module>) {
+        let context = Arc::new(Context::new());
+        context.layers.add(Arc::new(
+            crate::framework::layers::physical::BufferLayer::new("kernel", memory),
+        ));
+        let table = IsfFile::from_slice(isf.as_bytes()).unwrap();
+        context.add_symbol_table(Arc::new(crate::framework::symbols::SymbolTable::new(
+            "nt",
+            table,
+            crate::framework::symbols::native::x64_native_table(),
+        )));
+        let module = context
+            .add_module(Module::new("kernel", "nt", "kernel", 0).with_absolute_addresses(true));
+        (context, module)
+    }
+
+    #[test]
+    fn reads_the_software_pte_layout_from_kernel_symbols() {
+        let mask = 1u64 << 45;
+        let mut memory = vec![0u8; 0x400];
+        memory[0x108..0x110].copy_from_slice(&mask.to_le_bytes());
+        let (context, module) = pte_context(PTE_ISF, memory);
+        assert_eq!(
+            software_pte_layout(&context, &module),
+            SoftwarePteLayout {
+                page_file_low_bit: Some(12),
+                page_file_allocated_bit: Some(2),
+                swizzle_bit: Some(4),
+                invalid_pte_mask: Some(mask),
+            }
+        );
+    }
+
+    #[test]
+    fn reads_the_invalid_pte_mask_from_the_older_global() {
+        let mask = 1u64 << 47;
+        let mut memory = vec![0u8; 0x400];
+        memory[0x200..0x208].copy_from_slice(&mask.to_le_bytes());
+        let (context, module) = pte_context(PTE_ISF_GLOBAL, memory);
+        let layout = software_pte_layout(&context, &module);
+        assert_eq!(layout.page_file_low_bit, Some(12));
+        assert_eq!(layout.page_file_allocated_bit, None);
+        assert_eq!(layout.swizzle_bit, Some(4));
+        assert_eq!(layout.invalid_pte_mask, Some(mask));
+    }
+
+    #[test]
+    fn ignores_an_invalid_pte_mask_with_low_bits_set() {
+        // The mask can only cover PageFileHigh, the upper half of a 64-bit
+        // PTE, so one with low bits set cannot be used.
+        let mask = (1u64 << 45) | 1;
+        let mut memory = vec![0u8; 0x400];
+        memory[0x108..0x110].copy_from_slice(&mask.to_le_bytes());
+        let (context, module) = pte_context(PTE_ISF, memory);
+        assert_eq!(
+            software_pte_layout(&context, &module).invalid_pte_mask,
+            None
+        );
+    }
+
+    #[test]
+    fn adds_a_bitfields_byte_offset_to_its_start_bit() {
+        let shifted = PTE_ISF.replace(
+            "\"PageFileAllocated\": {\"offset\": 0",
+            "\"PageFileAllocated\": {\"offset\": 4",
+        );
+        let memory = vec![0u8; 0x400];
+        let (context, module) = pte_context(&shifted, memory);
+        assert_eq!(
+            software_pte_layout(&context, &module).page_file_allocated_bit,
+            Some(34)
+        );
+    }
+}
+
+/// The starting bit of one bitfield member of a compound type.
+fn member_start_bit(context: &Arc<Context>, template: &Arc<Template>, name: &str) -> Option<u32> {
+    let (offset, member) = context.symbol_space.find_member(template, name).ok()??;
+    let start_bit = match member.as_ref() {
+        Template::Bitfield { start_bit, .. } => *start_bit,
+        _ => return None,
+    };
+    let bit = offset.checked_mul(8)?.checked_add(u64::from(start_bit))?;
+    u32::try_from(bit).ok()
+}
+
+/// The software-PTE layout the kernel's own symbols describe.
+///
+/// The positions of the page-file number, allocated flag and swizzle bit are
+/// read from `_MMPTE_SOFTWARE`, and the mask the kernel ORs into unswizzled
+/// software PTEs from `MiState.Hardware.InvalidPteMask` (or the older global
+/// `MiInvalidPteMask`). Anything the symbols do not provide stays None and
+/// leaves that part of the decode on the older fixed layout.
+fn software_pte_layout(context: &Arc<Context>, kernel: &Module) -> SoftwarePteLayout {
+    let mut layout = SoftwarePteLayout::default();
+    let Ok(template) = context
+        .symbol_space
+        .get_type(&kernel.qualified("_MMPTE_SOFTWARE"))
+    else {
+        return layout;
+    };
+    layout.page_file_low_bit = member_start_bit(context, &template, "PageFileLow");
+    layout.page_file_allocated_bit = member_start_bit(context, &template, "PageFileAllocated");
+    let Some(swizzle_bit) = member_start_bit(context, &template, "SwizzleBit") else {
+        return layout;
+    };
+    layout.swizzle_bit = Some(swizzle_bit);
+    match read_invalid_pte_mask(context, kernel) {
+        Some(mask) if mask & 0xFFFF_FFFF == 0 => layout.invalid_pte_mask = Some(mask),
+        Some(mask) => log::debug!("Ignoring unusable InvalidPteMask {mask:#x}"),
+        None => log::debug!(
+            "No InvalidPteMask could be read; PTEs whose swizzle bit is clear \
+             will not be read from a page file"
+        ),
+    }
+    layout
+}
+
+/// The InvalidPteMask the kernel adds to software PTEs.
+///
+/// Newer kernels keep it in `MiState.Hardware.InvalidPteMask`, older ones in
+/// the global `MiInvalidPteMask`.
+fn read_invalid_pte_mask(context: &Arc<Context>, kernel: &Module) -> Option<u64> {
+    if let Ok(mi_state) =
+        context.object_from_symbol(kernel, "MiState", Some("_MI_SYSTEM_INFORMATION"))
+    {
+        if let Ok(mask) = mi_state
+            .member("Hardware")
+            .and_then(|hardware| hardware.member("InvalidPteMask"))
+            .and_then(|value| value.as_u64())
+        {
+            return Some(mask);
+        }
+    }
+    let address = context.symbol_offset(kernel, "MiInvalidPteMask").ok()?;
+    let data = context
+        .layers
+        .read(&kernel.layer_name, address, 8, false)
+        .ok()?;
+    let bytes: [u8; 8] = data.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
 /// Build a symbol file for a kernel nothing yet describes.

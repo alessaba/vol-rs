@@ -174,9 +174,17 @@ keeps them:
 | `clipboard` | `windows.clipboard.Clipboard` reports each session's window-station clipboard formats and correlations with the `Uscb` `tagCLIPDATA` allocations found in the pool (small and big pools), reading the actual copied bytes. Uses the bundled x64 GUI tables with a Win11 24H2/25H2 layout fallback; x86 GUI sessions are not supported. |
 | `notepad` | `windows.notepad.Notepad` extracts text from running `notepad.exe` processes. On XP/2003 x86 it walks the process heap when the kernel symbols describe it; otherwise it scans private read/write VADs for plausible UTF-16LE runs, so results are candidate edit-buffer text rather than proof of the visible control. |
 
-Not carried over yet: the pagefile (swap) layer, `evtlogs`, `vboxinfo`,
-`vmwareinfo`, `hpakinfo`, `raw2dmp`, `win10cookie`, and the HPAK and
-FireWire address spaces.
+Paged-out pages can be read from swap files supplied with
+`--single-swap-locations`. The page-file number, allocated and swizzle bit
+positions are read from the kernel's `_MMPTE_SOFTWARE` symbols, and the mask
+from `MiState.Hardware.InvalidPteMask` (or the older `MiInvalidPteMask`
+global), with the older fixed bit layout as a fallback when those fields are
+absent. When a kernel uses the swizzle bit but the mask cannot be read,
+unswizzled 64-bit entries are left unresolved rather than read from the wrong
+offset. Reads inside a swapped page keep their offset within the page.
+
+Not carried over yet: `evtlogs`, `vboxinfo`, `vmwareinfo`, `hpakinfo`,
+`raw2dmp`, `win10cookie`, and the HPAK and FireWire address spaces.
 
 ## Not reproducible
 

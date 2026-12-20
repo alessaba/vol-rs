@@ -11,7 +11,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use lru::LruCache;
 
@@ -51,7 +51,11 @@ pub struct PagingLevel {
 }
 
 const fn level(name: &'static str, size: u32, large_page: bool) -> PagingLevel {
-    PagingLevel { name, size, large_page }
+    PagingLevel {
+        name,
+        size,
+        large_page,
+    }
 }
 
 /// OS-specific reinterpretation of page table entries.
@@ -92,6 +96,26 @@ pub struct IntelConfig {
     pub swap_bit_offset: u32,
 }
 
+/// Where a Windows kernel keeps the fields of a software (paged-out) PTE.
+///
+/// These positions are read from the kernel's `_MMPTE_SOFTWARE` symbols when
+/// the image is recognised, because they changed between releases. A field is
+/// `None` when the symbols do not describe it, and the older fixed layout is
+/// used for that part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SoftwarePteLayout {
+    /// First bit of `_MMPTE_SOFTWARE.PageFileLow`, which names the page file.
+    pub page_file_low_bit: Option<u32>,
+    /// The `_MMPTE_SOFTWARE.PageFileAllocated` bit; when clear the entry is
+    /// not a page-file page.
+    pub page_file_allocated_bit: Option<u32>,
+    /// The `_MMPTE_SOFTWARE.SwizzleBit` bit.
+    pub swizzle_bit: Option<u32>,
+    /// `MiState.Hardware.InvalidPteMask`, which the kernel ORs into software
+    /// PTEs whose swizzle bit is clear.
+    pub invalid_pte_mask: Option<u64>,
+}
+
 /// The IA-32 two-level paging structure with 4-byte entries.
 pub const INTEL: IntelConfig = IntelConfig {
     entry_size: 4,
@@ -99,7 +123,10 @@ pub const INTEL: IntelConfig = IntelConfig {
     bits_per_register: 32,
     maxphyaddr: 32,
     maxvirtaddr: 32,
-    structure: &[level("page directory", 10, true), level("page table", 10, false)],
+    structure: &[
+        level("page directory", 10, true),
+        level("page table", 10, false),
+    ],
     flavour: Flavour::Generic,
     architecture: "Intel32",
     class_name: "Intel",
@@ -264,6 +291,9 @@ pub struct IntelLayer {
     index_shift: u32,
     canonical_prefix: u64,
     address_mask: u64,
+    /// The software-PTE layout the kernel's symbols describe, consulted when
+    /// a Windows translation faults on a paged-out entry.
+    software_pte: RwLock<SoftwarePteLayout>,
     metadata: HashMap<String, String>,
     /// Page tables read during translation, keyed by physical base address.
     /// `None` records a table that was read but rejected as bogus.
@@ -343,6 +373,7 @@ impl IntelLayer {
             index_shift,
             canonical_prefix,
             address_mask,
+            software_pte: RwLock::new(SoftwarePteLayout::default()),
             metadata,
             table_cache: Mutex::new(LruCache::new(NonZeroUsize::new(1024).unwrap())),
             entry_cache: Mutex::new(LruCache::new(NonZeroUsize::new(4096).unwrap())),
@@ -359,6 +390,16 @@ impl IntelLayer {
 
     pub fn config(&self) -> &IntelConfig {
         &self.config
+    }
+
+    /// The software-PTE layout this layer decodes paged-out entries with.
+    pub fn software_pte_layout(&self) -> SoftwarePteLayout {
+        *self.software_pte.read().unwrap()
+    }
+
+    /// Set the software-PTE layout from the kernel's symbols.
+    pub fn set_software_pte_layout(&self, layout: SoftwarePteLayout) {
+        *self.software_pte.write().unwrap() = layout;
     }
 
     /// Page shift for the intel memory layers.
@@ -523,7 +564,12 @@ impl IntelLayer {
         }
 
         let table = layers
-            .read(&self.base_layer, base_address, self.page_size() as usize, false)
+            .read(
+                &self.base_layer,
+                base_address,
+                self.page_size() as usize,
+                false,
+            )
             .ok();
 
         let table = table.and_then(|table| {
@@ -531,11 +577,7 @@ impl IntelLayer {
             let all_same = table
                 .chunks_exact(self.config.entry_size)
                 .all(|chunk| chunk == first);
-            if all_same {
-                None
-            } else {
-                Some(table)
-            }
+            if all_same { None } else { Some(table) }
         });
 
         self.table_cache
@@ -563,7 +605,11 @@ impl IntelLayer {
     /// # Returns
     ///
     /// The translated entry value.
-    fn translate_entry(&self, layers: &LayerContainer, page_address: u64) -> Result<TranslatedEntry> {
+    fn translate_entry(
+        &self,
+        layers: &LayerContainer,
+        page_address: u64,
+    ) -> Result<TranslatedEntry> {
         if let Some(cached) = self.entry_cache.lock().unwrap().get(&page_address) {
             return match cached {
                 Ok((entry, position)) => Ok(TranslatedEntry {
@@ -589,7 +635,10 @@ impl IntelLayer {
             Err(_) => Err(()),
         };
         if cache_value.is_ok() {
-            self.entry_cache.lock().unwrap().put(page_address, cache_value);
+            self.entry_cache
+                .lock()
+                .unwrap()
+                .put(page_address, cache_value);
         }
         result
     }
@@ -686,7 +735,44 @@ impl IntelLayer {
         let page_offset = mask_bits(offset, translated.position, 0);
         let page = (pfn << self.page_shift()) | page_offset;
 
-        Ok((page, 1u64 << (translated.position + 1), self.base_layer.clone()))
+        Ok((
+            page,
+            1u64 << (translated.position + 1),
+            self.base_layer.clone(),
+        ))
+    }
+
+    /// The high part of a software PTE, with the InvalidPteMask removed when
+    /// the entry's swizzle bit is clear.
+    ///
+    /// Returns None when a swizzled kernel has no usable mask and a 64-bit
+    /// entry's swizzle bit is clear, because the high bits may then carry the
+    /// mask and cannot be trusted as a page-file offset.
+    fn software_page_file_high(
+        &self,
+        entry: u64,
+        bit_offset: u32,
+        layout: &SoftwarePteLayout,
+    ) -> Option<u64> {
+        let mut page_file_high = entry >> bit_offset;
+        let Some(swizzle_bit) = layout.swizzle_bit else {
+            return Some(page_file_high);
+        };
+        if swizzle_bit >= u64::BITS {
+            return None;
+        }
+        if entry & (1u64 << swizzle_bit) != 0 {
+            return Some(page_file_high);
+        }
+        match layout.invalid_pte_mask {
+            Some(mask) => {
+                page_file_high &= !(mask >> bit_offset);
+                Some(page_file_high)
+            }
+            // The mask only exists in 64-bit PTEs.
+            None if self.config.entry_size < 8 => Some(page_file_high),
+            None => None,
+        }
     }
 
     /// Windows encodes swapped-out pages in otherwise invalid entries. Decode
@@ -697,27 +783,83 @@ impl IntelLayer {
         }
         let (entry, invalid_bits) = match &error {
             VolatilityError::InvalidAddress {
-                fault: AddressFault::Paged { entry, invalid_bits },
+                fault:
+                    AddressFault::Paged {
+                        entry,
+                        invalid_bits,
+                    },
                 ..
             } => (*entry, *invalid_bits),
             _ => return Err(error),
         };
 
+        // Only a page-table entry locates data in a page file; a paged-out
+        // upper-level entry locates a page table and is not read as a page.
+        if invalid_bits != self.config.page_size_in_bits {
+            return Err(error);
+        }
         let transition = entry & (1 << PAGE_BIT_TRANSITION) != 0;
         let prototype = entry & (1 << PAGE_BIT_PROTOTYPE) != 0;
-        let page_file = entry & (1 << 7) != 0;
         let valid = entry & PAGE_PRESENT != 0;
-        // Which of the configured swap layers holds the page.
-        let swap_index = ((entry >> 1) & 0xF) as usize;
-
-        let is_swapped = !transition && !prototype && !valid && page_file;
-        if !is_swapped || (entry >> self.config.swap_bit_offset) == 0 {
+        if transition || prototype || valid {
             return Err(error);
         }
 
-        let swap_offset = (entry >> self.config.swap_bit_offset) << invalid_bits;
+        let layout = self.software_pte_layout();
+        let bit_offset = self.config.swap_bit_offset;
+        let (in_page_file, page_file_low_bit) = match layout.page_file_low_bit {
+            Some(low_bit) if low_bit < u64::BITS => {
+                // Protection (bits 5-9) is zero in entries that are not paged
+                // out, such as the kernel's lists of free system PTEs.
+                let mut in_page_file = (entry >> 5) & 0x1F != 0;
+                if let Some(allocated_bit) = layout.page_file_allocated_bit {
+                    if allocated_bit >= u64::BITS || entry & (1u64 << allocated_bit) == 0 {
+                        in_page_file = false;
+                    }
+                }
+                (in_page_file, low_bit)
+            }
+            Some(_) => return Err(error),
+            None => {
+                // Without the kernel's layout, keep the old fixed test: bit 7
+                // marks a page-file entry and the page-file number is at bit 1.
+                (entry & (1u64 << 7) != 0, 1)
+            }
+        };
+        if !in_page_file {
+            return Err(error);
+        }
+
+        // An all-ones PageFileHigh is a PTE whose contents must be rebuilt
+        // from the VAD, not a page in a page file.
+        let high_bits = (self.config.entry_size as u32 * 8).saturating_sub(bit_offset);
+        if high_bits == 0 || high_bits >= u64::BITS {
+            return Err(error);
+        }
+        let lookup_needed = (1u64 << high_bits) - 1;
+        if entry >> bit_offset == lookup_needed {
+            return Err(error);
+        }
+
+        let Some(page_file_high) = self.software_page_file_high(entry, bit_offset, &layout) else {
+            return Err(error);
+        };
+        if page_file_high == 0 {
+            return Err(error);
+        }
+        let swap_index = ((entry >> page_file_low_bit) & 0xF) as usize;
+        let Some(swap_offset) = page_file_high.checked_shl(invalid_bits) else {
+            return Err(error);
+        };
+
         if let Some(swap_layer) = self.swap_layers.get(swap_index) {
-            return Ok((swap_offset, 1u64 << invalid_bits, swap_layer.clone()));
+            // As for a present page, keep the offset inside the page.
+            let page_offset = offset & ((1u64 << invalid_bits) - 1);
+            return Ok((
+                swap_offset | page_offset,
+                1u64 << invalid_bits,
+                swap_layer.clone(),
+            ));
         }
 
         Err(VolatilityError::InvalidAddress {
@@ -831,7 +973,13 @@ impl DataLayer for IntelLayer {
         self.walk_mapping_raw(layers, offset, length, ignore_errors, on_entry)
     }
 
-    fn read(&self, layers: &LayerContainer, offset: u64, length: usize, pad: bool) -> Result<Vec<u8>> {
+    fn read(
+        &self,
+        layers: &LayerContainer,
+        offset: u64,
+        length: usize,
+        pad: bool,
+    ) -> Result<Vec<u8>> {
         read_via_mapping(self, layers, offset, length, pad)
     }
 
@@ -887,7 +1035,6 @@ impl IntelLayer {
         ignore_errors: bool,
         on_entry: &mut dyn FnMut(&MappingEntry),
     ) -> Result<()> {
-
         if length == 0 {
             match self.translate(layers, offset) {
                 Ok((mapped_offset, _, layer)) => {
@@ -963,7 +1110,9 @@ impl IntelLayer {
                     // We can jump more if we know where the page fault
                     // occured.
                     let mask = skip_mask.unwrap_or_else(|| {
-                        let bits = error.invalid_bits().unwrap_or(self.config.page_size_in_bits);
+                        let bits = error
+                            .invalid_bits()
+                            .unwrap_or(self.config.page_size_in_bits);
                         (1u64 << bits) - 1
                     });
                     let advance = mask + 1 - (offset & mask);
@@ -1073,7 +1222,406 @@ mod tests {
     fn canonical_addresses_round_trip() {
         let layer = IntelLayer::new("virtual", "base", 0x1000, INTEL_32E);
         let kernel_address = 0xFFFF_F800_0000_0000u64;
-        assert_eq!(layer.canonicalize(layer.decanonicalize(kernel_address)), kernel_address);
+        assert_eq!(
+            layer.canonicalize(layer.decanonicalize(kernel_address)),
+            kernel_address
+        );
+    }
+
+    /// A swap layer holding sixteen pages, each marked with its slot number.
+    fn swap_image() -> Vec<u8> {
+        let mut data = vec![0u8; 16 * 0x1000];
+        for slot in 0..16usize {
+            let start = slot * 0x1000;
+            data[start..start + 4].copy_from_slice(&(slot as u32).to_le_bytes());
+            for (index, byte) in data[start + 4..start + 0x1000].iter_mut().enumerate() {
+                *byte = (slot * 3 + index) as u8;
+            }
+        }
+        data
+    }
+
+    /// A 64-bit image whose page-table entry for virtual page 0x1000 is `leaf`.
+    fn image_32e_with_leaf(leaf: u64) -> (Vec<u8>, u64) {
+        image_32e_with_leaves(leaf, None)
+    }
+
+    /// A 64-bit image with a leaf for 0x1000 and optionally one for 0x2000.
+    fn image_32e_with_leaves(first: u64, second: Option<u64>) -> (Vec<u8>, u64) {
+        let mut memory = vec![0u8; 0x8000];
+        let pml4 = 0x1000u64;
+        let pdpt = 0x2000u64;
+        let pd = 0x3000u64;
+        let pt = 0x4000u64;
+        let mut write = |table: u64, index: u64, value: u64| {
+            let at = (table + index * 8) as usize;
+            memory[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        let address = 0x1000u64;
+        let pml4_index = (address >> 39) & 0x1FF;
+        let pdpt_index = (address >> 30) & 0x1FF;
+        let pd_index = (address >> 21) & 0x1FF;
+        let pt_index = (address >> 12) & 0x1FF;
+        write(pml4, pml4_index, pdpt | 1);
+        write(pdpt, pdpt_index, pd | 1);
+        write(pd, pd_index, pt | 1);
+        write(pt, pt_index, first);
+        write(pt, pt_index + 1, second.unwrap_or(0xAB));
+        write(pt, pt_index + 2, 0xCD);
+        // Keep the tables distinct so the duplicate-table check accepts them.
+        write(pml4, (pml4_index + 1) % 512, 0xAB);
+        write(pdpt, (pdpt_index + 1) % 512, 0xAB);
+        write(pd, (pd_index + 1) % 512, 0xAB);
+        (memory, pml4)
+    }
+
+    /// A PAE image whose page-table entry for virtual page 0x1000 is `leaf`.
+    fn image_pae_with_leaf(leaf: u64) -> (Vec<u8>, u64) {
+        let mut memory = vec![0u8; 0x8000];
+        let pdpt = 0x1000u64;
+        let pd = 0x2000u64;
+        let pt = 0x3000u64;
+        let mut write = |table: u64, index: u64, value: u64| {
+            let at = (table + index * 8) as usize;
+            memory[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        write(pdpt, 0, pd | 1);
+        write(pd, 0, pt | 1);
+        write(pt, 1, leaf);
+        write(pdpt, 1, 0xAB);
+        write(pd, 1, 0xAB);
+        write(pt, 2, 0xAB);
+        (memory, pdpt)
+    }
+
+    /// A 64-bit image whose page-directory entry for virtual page 0x1000 is
+    /// `pde` rather than a pointer to a page table.
+    fn image_32e_with_pde(pde: u64) -> (Vec<u8>, u64) {
+        let mut memory = vec![0u8; 0x6000];
+        let pml4 = 0x1000u64;
+        let pdpt = 0x2000u64;
+        let pd = 0x3000u64;
+        let mut write = |table: u64, index: u64, value: u64| {
+            let at = (table + index * 8) as usize;
+            memory[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        write(pml4, 0, pdpt | 1);
+        write(pdpt, 0, pd | 1);
+        write(pd, 0, pde);
+        write(pml4, 1, 0xAB);
+        write(pdpt, 1, 0xAB);
+        write(pd, 1, 0xAB);
+        (memory, pml4)
+    }
+
+    /// A 32-bit image whose page-table entry for virtual page 0x1000 is `leaf`.
+    fn image_x86_with_leaf(leaf: u32) -> (Vec<u8>, u64) {
+        let mut memory = vec![0u8; 0x4000];
+        let pd = 0x1000u64;
+        let pt = 0x2000u64;
+        let mut write = |table: u64, index: u64, value: u32| {
+            let at = (table + index * 4) as usize;
+            memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        write(pd, 0, (pt | 1) as u32);
+        write(pt, 1, leaf);
+        write(pd, 1, 0xAB);
+        write(pt, 2, 0xAB);
+        (memory, pd)
+    }
+
+    fn layer_32e(leaf: u64, layout: SoftwarePteLayout) -> (LayerContainer, IntelLayer, Vec<u8>) {
+        let (memory, pml4) = image_32e_with_leaf(leaf);
+        let swap = swap_image();
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        layers.add(Arc::new(BufferLayer::new("swap0", swap.clone())));
+        layers.add(Arc::new(BufferLayer::new("swap1", swap.clone())));
+        let layer = IntelLayer::with_swap(
+            "virtual",
+            "base",
+            pml4,
+            WINDOWS_INTEL_32E,
+            vec!["swap0".to_string(), "swap1".to_string()],
+        );
+        layer.set_software_pte_layout(layout);
+        (layers, layer, swap)
+    }
+
+    fn new_pte_layout() -> SoftwarePteLayout {
+        SoftwarePteLayout {
+            page_file_low_bit: Some(12),
+            page_file_allocated_bit: None,
+            swizzle_bit: Some(4),
+            invalid_pte_mask: Some(1 << 45),
+        }
+    }
+
+    const PTE_MASK_HIGH: u64 = (1 << 45) >> 32;
+
+    fn software_pte(high: u64, number: u64, protection: u64, swizzle: u64, low_bit: u32) -> u64 {
+        (high << 32) | (number << low_bit) | (protection << 5) | (swizzle << 4)
+    }
+
+    fn assert_not_swapped(layers: &LayerContainer, layer: &IntelLayer, address: u64) {
+        let error = layer.translate_single(layers, address).unwrap_err();
+        match &error {
+            crate::error::VolatilityError::InvalidAddress {
+                fault:
+                    crate::error::AddressFault::Paged { .. } | crate::error::AddressFault::Invalid,
+                ..
+            } => {}
+            other => panic!("expected a plain paged fault, got {other}"),
+        }
+    }
+
+    #[test]
+    fn removes_the_mask_from_unswizzled_software_ptes() {
+        let entry = software_pte(PTE_MASK_HIGH | 5, 0, 4, 0, 12);
+        let (layers, layer, swap) = layer_32e(entry, new_pte_layout());
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap0".to_string())
+        );
+        assert_eq!(
+            layer.translate_single(&layers, 0x1004).unwrap(),
+            (5 * 0x1000 + 4, "swap0".to_string())
+        );
+        assert_eq!(
+            layer.read(&layers, 0x1004, 4, false).unwrap(),
+            &swap[5 * 0x1000 + 4..5 * 0x1000 + 8]
+        );
+    }
+
+    #[test]
+    fn keeps_the_mask_when_the_swizzle_bit_is_set() {
+        let entry = software_pte(PTE_MASK_HIGH | 5, 0, 4, 1, 12);
+        let (layers, layer, _) = layer_32e(entry, new_pte_layout());
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            ((PTE_MASK_HIGH | 5) << 12, "swap0".to_string())
+        );
+    }
+
+    #[test]
+    fn refuses_unswizzled_ptes_when_the_invalid_mask_is_unknown() {
+        let layout = SoftwarePteLayout {
+            invalid_pte_mask: None,
+            ..new_pte_layout()
+        };
+        // Both the masked demand-zero entry and an ordinary low high word may
+        // carry the unknown mask, so neither is treated as paged out.
+        let (layers, layer, _) = layer_32e(software_pte(PTE_MASK_HIGH, 0, 4, 0, 12), layout);
+        assert_not_swapped(&layers, &layer, 0x1000);
+        let (layers, layer, _) = layer_32e(software_pte(5, 0, 4, 0, 12), layout);
+        assert_not_swapped(&layers, &layer, 0x1000);
+        // A swizzled entry never carries the mask, so it is still readable.
+        let entry = software_pte(PTE_MASK_HIGH | 5, 0, 4, 1, 12);
+        let (layers, layer, _) = layer_32e(entry, layout);
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            ((PTE_MASK_HIGH | 5) << 12, "swap0".to_string())
+        );
+    }
+
+    #[test]
+    fn mask_zero_leaves_the_page_file_high_alone() {
+        let layout = SoftwarePteLayout {
+            invalid_pte_mask: Some(0),
+            ..new_pte_layout()
+        };
+        let (layers, layer, _) = layer_32e(software_pte(5, 0, 4, 0, 12), layout);
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap0".to_string())
+        );
+        let (layers, layer, _) = layer_32e(software_pte(0, 0, 4, 0, 12), layout);
+        assert_not_swapped(&layers, &layer, 0x1000);
+    }
+
+    #[test]
+    fn page_file_number_and_allocated_bit_follow_the_kernel_layout() {
+        // The page file number sits at bit 12, and bit 2 is PageFileAllocated.
+        let layout = SoftwarePteLayout {
+            page_file_allocated_bit: Some(2),
+            ..new_pte_layout()
+        };
+        let entry = software_pte(3, 1, 4, 0, 12) | (1 << 2);
+        let (layers, layer, _) = layer_32e(entry, layout);
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (3 * 0x1000, "swap1".to_string())
+        );
+        let unallocated = software_pte(3, 1, 4, 0, 12);
+        let (layers, layer, _) = layer_32e(unallocated, layout);
+        assert_not_swapped(&layers, &layer, 0x1000);
+    }
+
+    #[test]
+    fn old_layout_falls_back_to_bit_seven_and_page_file_at_bit_one() {
+        // Without any layout, bit 7 must be set and the number sits at bit 1.
+        let entry = software_pte(5, 1, 4, 0, 1);
+        let (layers, layer, swap) = layer_32e(entry, SoftwarePteLayout::default());
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap1".to_string())
+        );
+        assert_eq!(
+            layer.read(&layers, 0x1004, 4, false).unwrap(),
+            &swap[5 * 0x1000 + 4..5 * 0x1000 + 8]
+        );
+        // With the old layout known, any protection makes it a page-file
+        // entry; a clear protection field does not.
+        let old_layout = SoftwarePteLayout {
+            page_file_low_bit: Some(1),
+            ..SoftwarePteLayout::default()
+        };
+        let (layers, layer, _) = layer_32e(software_pte(5, 0, 1, 0, 1), old_layout);
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap0".to_string())
+        );
+        let (layers, layer, _) = layer_32e(software_pte(5, 0, 0, 0, 1), old_layout);
+        assert_not_swapped(&layers, &layer, 0x1000);
+        let (layers, layer, _) =
+            layer_32e(software_pte(5, 0, 1, 0, 1), SoftwarePteLayout::default());
+        assert_not_swapped(&layers, &layer, 0x1000);
+        // Without a known page-file number bit, PageFileAllocated is not
+        // consulted either, so the legacy bit-7 test still accepts the entry.
+        let legacy_with_allocated = SoftwarePteLayout {
+            page_file_low_bit: None,
+            page_file_allocated_bit: Some(2),
+            ..SoftwarePteLayout::default()
+        };
+        let (layers, layer, _) = layer_32e(software_pte(5, 1, 4, 0, 1), legacy_with_allocated);
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap1".to_string())
+        );
+    }
+
+    #[test]
+    fn a_read_across_two_paged_out_pages_uses_each_slots_offset() {
+        let first = software_pte(9, 0, 4, 0, 12);
+        let second = software_pte(5, 0, 4, 0, 12);
+        let (memory, pml4) = image_32e_with_leaves(first, Some(second));
+        let swap = swap_image();
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        layers.add(Arc::new(BufferLayer::new("swap0", swap.clone())));
+        let layer = IntelLayer::with_swap(
+            "virtual",
+            "base",
+            pml4,
+            WINDOWS_INTEL_32E,
+            vec!["swap0".to_string()],
+        );
+        layer.set_software_pte_layout(new_pte_layout());
+        let data = layer.read(&layers, 0x2000 - 4, 12, false).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&swap[9 * 0x1000 + 0xffc..10 * 0x1000]);
+        expected.extend_from_slice(&swap[5 * 0x1000..5 * 0x1000 + 8]);
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn pae_masks_unswizzled_software_ptes_and_reads_swap_pages() {
+        let entry = software_pte(PTE_MASK_HIGH | 5, 0, 4, 0, 12);
+        let (memory, pdpt) = image_pae_with_leaf(entry);
+        let swap = swap_image();
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        layers.add(Arc::new(BufferLayer::new("swap0", swap.clone())));
+        let layer = IntelLayer::with_swap(
+            "virtual",
+            "base",
+            pdpt,
+            WINDOWS_INTEL_PAE,
+            vec!["swap0".to_string()],
+        );
+        layer.set_software_pte_layout(new_pte_layout());
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap0".to_string())
+        );
+        assert_eq!(
+            layer.read(&layers, 0x1004, 4, false).unwrap(),
+            &swap[5 * 0x1000 + 4..5 * 0x1000 + 8]
+        );
+    }
+
+    #[test]
+    fn all_ones_ptes_and_paged_out_page_tables_are_not_read_as_page_file_data() {
+        let all_ones = (1u64 << 32) - 1;
+        let (layers, layer, _) = layer_32e(software_pte(all_ones, 0, 4, 0, 12), new_pte_layout());
+        assert_not_swapped(&layers, &layer, 0x1000);
+        let (layers, layer, _) = layer_32e(
+            software_pte(all_ones, 0, 4, 0, 12),
+            SoftwarePteLayout::default(),
+        );
+        assert_not_swapped(&layers, &layer, 0x1000);
+
+        let (memory, pml4) = image_32e_with_pde(software_pte(5, 0, 4, 0, 12));
+        let swap = swap_image();
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        layers.add(Arc::new(BufferLayer::new("swap0", swap)));
+        let layer = IntelLayer::with_swap(
+            "virtual",
+            "base",
+            pml4,
+            WINDOWS_INTEL_32E,
+            vec!["swap0".to_string()],
+        );
+        layer.set_software_pte_layout(new_pte_layout());
+        assert_not_swapped(&layers, &layer, 0x1000);
+    }
+
+    #[test]
+    fn a_32_bit_windows_swap_page_starts_at_the_requested_offset() {
+        let leaf = (5u32 << 12) | (4 << 5);
+        let (memory, pd) = image_x86_with_leaf(leaf);
+        let swap = swap_image();
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        layers.add(Arc::new(BufferLayer::new("swap0", swap.clone())));
+        let layer = IntelLayer::with_swap(
+            "virtual",
+            "base",
+            pd,
+            WINDOWS_INTEL,
+            vec!["swap0".to_string()],
+        );
+        layer.set_software_pte_layout(SoftwarePteLayout {
+            page_file_low_bit: Some(1),
+            ..SoftwarePteLayout::default()
+        });
+        assert_eq!(
+            layer.translate_single(&layers, 0x1000).unwrap(),
+            (5 * 0x1000, "swap0".to_string())
+        );
+        assert_eq!(
+            layer.read(&layers, 0x1004, 4, false).unwrap(),
+            &swap[5 * 0x1000 + 4..5 * 0x1000 + 8]
+        );
+    }
+
+    #[test]
+    fn without_a_swap_layer_the_fault_reports_the_unmasked_offset() {
+        let entry = software_pte(PTE_MASK_HIGH | 5, 0, 4, 0, 12);
+        let (memory, pml4) = image_32e_with_leaf(entry);
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        let layer = IntelLayer::with_swap("virtual", "base", pml4, WINDOWS_INTEL_32E, Vec::new());
+        layer.set_software_pte_layout(new_pte_layout());
+        let error = layer.translate_single(&layers, 0x1000).unwrap_err();
+        match error {
+            crate::error::VolatilityError::InvalidAddress {
+                fault: crate::error::AddressFault::Swapped { swap_offset, .. },
+                ..
+            } => assert_eq!(swap_offset, 5 * 0x1000),
+            other => panic!("expected a swapped fault, got {other}"),
+        }
     }
 
     #[test]

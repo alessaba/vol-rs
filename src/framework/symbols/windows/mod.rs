@@ -169,11 +169,13 @@ impl Process {
         // Match the kernel layer's addressing mode so a 32-bit image does not
         // get a 64-bit layer.
         let kernel_layer = context.layers.get(self.object.layer_name())?;
-        let config = kernel_layer
-            .as_any()
-            .downcast_ref::<IntelLayer>()
+        let kernel_intel = kernel_layer.as_any().downcast_ref::<IntelLayer>();
+        let config = kernel_intel
             .map(|layer| layer.config().clone())
             .unwrap_or(WINDOWS_INTEL_32E);
+        let pte_layout = kernel_intel
+            .map(|layer| layer.software_pte_layout())
+            .unwrap_or_default();
         let config = if config.bits_per_register == 32 {
             WINDOWS_INTEL
         } else {
@@ -182,12 +184,9 @@ impl Process {
 
         let pid = self.pid().unwrap_or(0);
         let layer_name = context.layers.free_name(&format!("process_{pid}"));
-        context.layers.add(Arc::new(IntelLayer::new(
-            &layer_name,
-            physical_layer,
-            dtb,
-            config,
-        )));
+        let layer = IntelLayer::new(&layer_name, physical_layer, dtb, config);
+        layer.set_software_pte_layout(pte_layout);
+        context.layers.add(Arc::new(layer));
         Ok(layer_name)
     }
 
