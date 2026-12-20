@@ -12,6 +12,7 @@ pub mod certificates;
 pub mod getcellroutine;
 pub mod amcache;
 pub mod scheduled_tasks;
+pub mod shellbags;
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ pub fn register(registry: &mut PluginRegistry) {
     registry.add(Arc::new(getcellroutine::GetCellRoutine));
     registry.add(Arc::new(amcache::Amcache));
     registry.add(Arc::new(scheduled_tasks::ScheduledTasks));
+    registry.add(Arc::new(shellbags::ShellBags));
 
     // The credential plugins kept their original top-level paths working.
     registry.add(Arc::new(

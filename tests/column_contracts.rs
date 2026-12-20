@@ -1129,6 +1129,20 @@ const EXPECTED: &[(&str, &[&str])] = &[
     ),
     ("windows.registry.hivescan.HiveScan", &["Offset"]),
     (
+        "windows.registry.shellbags.ShellBags",
+        &[
+            "Registry",
+            "Key",
+            "LastWrite",
+            "FileName",
+            "Create",
+            "Access",
+            "Attributes",
+            "Unicode",
+            "Path",
+        ],
+    ),
+    (
         "windows.registry.userassist.UserAssist",
         &[
             "Hive Offset",

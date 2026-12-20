@@ -165,13 +165,14 @@ keeps them:
 
 | Feature | How |
 |---|---|
-| Windows hibernation files (64-bit Windows 8 - 11) | `-f hiberfil.sys` stacks a hibernation layer automatically, so every plugin reads the hibernated memory directly. `windows.hibernation.Info` reports the header and layout, and `windows.hibernation.Dump` writes the memory out as a raw image. Raw, plain LZ77 and LZ77+Huffman sets are all decoded in-process. Files with 2048-byte pages (32-bit Windows) are refused. |
+| Windows hibernation files (Windows 7 - 11) | `-f hiberfil.sys` stacks a hibernation layer automatically, so every plugin reads the hibernated memory directly. `windows.hibernation.Info` reports the header and layout, and `windows.hibernation.Dump` writes the memory out as a raw image. Modern Windows 8-11 layouts decode raw, plain LZ77 and LZ77+Huffman sets in-process; Windows 7 x64 and x86 files use the older range-table and Xpress plain-LZ77 block format. Files with 2048-byte pages are refused. |
 | `objtypescan` | `windows.objtypescan.ObjTypeScan` lists the kernel's `_OBJECT_TYPE` objects from its type table. |
 | `bioskbd` | `windows.bioskbd.BiosKbd` reads the BIOS keyboard buffer. |
 | `iehistory` | `windows.iehistory.IEHistory` recovers Internet Explorer cache and history records, with `--leak` and `--redr` for deleted and redirected ones. |
+| `shellbags` | `windows.registry.shellbags.ShellBags` rebuilds Explorer folder paths from the BagMRU keys in NTUSER.DAT and UsrClass.dat, following MRUListEx order and reporting each file entry's timestamps, attributes, short/Unicode names and full path. |
 
 Not carried over yet: the pagefile (swap) layer, the plugins that need win32k
-GUI types (`clipboard`, `notepad`), `shellbags`, `evtlogs`, the XP-era
+GUI types (`clipboard`, `notepad`), `evtlogs`, the XP-era
 network scanners (`connections`, `connscan`, `sockscan`, `sockets`),
 `vboxinfo`, `vmwareinfo`, `hpakinfo`, `raw2dmp`, `win10cookie`, and the
 HPAK and FireWire address spaces.

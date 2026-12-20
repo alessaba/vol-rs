@@ -63,17 +63,22 @@ impl Plugin for Info {
         let mut row = |name: &str, value: Value| -> Result<()> {
             grid.push(0, vec![Value::string(name), value])
         };
-        row("Signature", Value::string("HIBR"))?;
+        row("Signature", Value::string(header.signature))?;
         row("Layout", Value::string(header.layout.label()))?;
         row("PageSize", Value::int(header.page_size as i64))?;
         row("SystemTime", wintime_value(header.system_time))?;
-        row("NumPagesForLoader", Value::uint(header.boot_pages))?;
-        row("FirstBootRestorePage", Value::uint(header.first_boot_page))?;
-        row("KernelPagesProcessed", Value::uint(header.kernel_pages))?;
-        row(
-            "FirstKernelRestorePage",
-            Value::uint(header.first_kernel_page),
-        )?;
+        if let Some(legacy) = header.legacy {
+            row("FirstTablePage", Value::uint(legacy.first_table_page))?;
+            row("RangeTables", Value::uint(legacy.range_tables as u64))?;
+        } else {
+            row("NumPagesForLoader", Value::uint(header.boot_pages))?;
+            row("FirstBootRestorePage", Value::uint(header.first_boot_page))?;
+            row("KernelPagesProcessed", Value::uint(header.kernel_pages))?;
+            row(
+                "FirstKernelRestorePage",
+                Value::uint(header.first_kernel_page),
+            )?;
+        }
         row("CompressionSets", Value::int(hiber.set_count() as i64))?;
         row("MappedPages", Value::uint(hiber.page_count()))?;
         Ok(grid)
@@ -143,7 +148,7 @@ impl Plugin for Dump {
 
 fn not_hibernation() -> VolatilityError {
     VolatilityError::Other(
-        "The image is not a modern Windows hibernation file (or its layout is not supported)"
+        "The image is not a supported Windows 7-11 hibernation file (or its layout is not supported)"
             .to_string(),
     )
 }

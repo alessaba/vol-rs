@@ -13,16 +13,24 @@
 //! layout is worked out by following each candidate's section chains and
 //! keeping the one whose page counts agree with the header.
 //!
+//! Windows 7 wrote the same HIBR signature with an older layout: range tables
+//! list physical page ranges, and Xpress blocks of at most sixteen pages sit
+//! after each table page. Because the magic is shared with modern files, the
+//! modern layouts are tried first, then the Windows 7 x64 and x86 ones.
+//! Windows XP/2003 wrote a lowercase hibr signature, which is not supported.
+//!
 //! Decompressed sets are cached, so a page of memory is decompressed once and
 //! shared by every read that touches it, and the raw file is never held in
 //! memory as a whole.
 //!
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
-//! the Volatility Software License 1.0. The file format and layout offsets
-//! follow the hibernation layer contributed upstream (volatility3#1036).
+//! the Volatility Software License 1.0. The modern file format and layout
+//! offsets follow the hibernation layer contributed upstream (volatility3#1036);
+//! the Windows 7 range tables and Xpress block container follow the public
+//! libhibr format description.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -49,11 +57,35 @@ const MAX_RUNS: u64 = 16;
 /// 256 pages (one megabyte), so this bounds the cache at sixteen megabytes.
 const CACHED_SETS: usize = 16;
 
-/// Header offsets, common to every layout.
+/// Header offsets, common to every modern layout.
 const PAGE_SIZE_OFFSET: usize = 0x18;
 const SYSTEM_TIME_OFFSET: usize = 0x20;
 const BOOT_PAGES_OFFSET: usize = 0x58;
 const FIRST_BOOT_PAGE_OFFSET: usize = 0x68;
+
+/// Header offsets in a Windows 7 header. The x64 layout shares its page-size
+/// and time offsets with the modern header; the x86 layout puts them four and
+/// eight bytes earlier and records the first range table in a 32-bit field.
+const LEGACY_X64_PAGE_SIZE_OFFSET: usize = 0x18;
+const LEGACY_X64_SYSTEM_TIME_OFFSET: usize = 0x20;
+const LEGACY_X64_FIRST_TABLE_PAGE_OFFSET: usize = 0x60;
+const LEGACY_X86_PAGE_SIZE_OFFSET: usize = 0x14;
+const LEGACY_X86_SYSTEM_TIME_OFFSET: usize = 0x18;
+const LEGACY_X86_FIRST_TABLE_PAGE_OFFSET: usize = 0x4C;
+
+/// Windows 7 range table entries: x64 uses 64-bit bounds and stores up to 255,
+/// while x86 uses 32-bit bounds and stores up to 511.
+const LEGACY_X64_ENTRIES_OFFSET: usize = 0x10;
+const LEGACY_X64_ENTRY_SIZE: usize = 16;
+const LEGACY_X64_MAX_ENTRIES: u64 = 0xFF;
+const LEGACY_X86_ENTRIES_OFFSET: usize = 0x08;
+const LEGACY_X86_ENTRY_SIZE: usize = 8;
+const LEGACY_X86_MAX_ENTRIES: u64 = 0x1FF;
+
+/// Each Windows 7 compression block opens with this 0x20-byte header.
+const XPRESS_BLOCK_HEADER_SIZE: u64 = 0x20;
+const XPRESS_MAGIC: &[u8] = b"\x81\x81xpress";
+const XPRESS_MAX_PAGES: u64 = 16;
 
 /// How much of the header is read up front: enough for the furthest field any
 /// layout uses.
@@ -73,6 +105,11 @@ pub enum Layout {
     /// Windows 11 24H2 (build 26100), which packs set lengths and codecs
     /// differently and moved the kernel page counter between builds.
     Windows11_24H2,
+    /// Windows 7 x64: range tables list 64-bit physical page ranges and
+    /// Xpress blocks follow each table page.
+    Windows7x64,
+    /// Windows 7 x86: the same range-table scheme with 32-bit bounds.
+    Windows7x86,
 }
 
 impl Layout {
@@ -84,6 +121,8 @@ impl Layout {
             Layout::Windows10_1607 => "Windows 10 1607",
             Layout::Windows10_1703 => "Windows 10 1703 - Windows 11 23H2",
             Layout::Windows11_24H2 => "Windows 11 24H2",
+            Layout::Windows7x64 => "Windows 7 x64",
+            Layout::Windows7x86 => "Windows 7 x86",
         }
     }
 
@@ -104,14 +143,27 @@ impl Layout {
             Layout::Windows10_1607 => &[0x220],
             Layout::Windows10_1703 => &[0x230],
             Layout::Windows11_24H2 => &[0x238, 0x250],
+            Layout::Windows7x64 | Layout::Windows7x86 => &[],
         }
     }
+}
+
+/// Extra metadata a Windows 7 hibernation header carries in place of the
+/// modern boot and kernel section fields.
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyHeader {
+    /// The page in the file where the first range table starts.
+    pub first_table_page: u64,
+    /// How many range table pages the file's chain holds.
+    pub range_tables: usize,
 }
 
 /// What the header at the start of a hibernation file records.
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
     pub layout: Layout,
+    /// The signature the file opened with, always "HIBR" for supported files.
+    pub signature: &'static str,
     pub page_size: u32,
     /// The time the image was saved, as a Windows FILETIME: the LowPart and
     /// High1Time of the header's _KSYSTEM_TIME joined.
@@ -123,6 +175,8 @@ pub struct Header {
     /// The same for the kernel section.
     pub kernel_pages: u64,
     pub first_kernel_page: u64,
+    /// Present for Windows 7 layouts, which have no boot and kernel sections.
+    pub legacy: Option<LegacyHeader>,
 }
 
 /// How a compression set's stored bytes are encoded.
@@ -174,9 +228,14 @@ pub fn check(layers: &LayerContainer, layer: &str) -> Result<()> {
             layer,
             "The hibernation file is in a resuming state and is not readable",
         )),
-        b"hibr" | b"wake" => Err(VolatilityError::layer(
+        b"hibr" => Err(VolatilityError::layer(
             layer,
-            "Hibernation files from Windows 7 and earlier are not supported",
+            "Windows XP/2003 hibernation files (lowercase hibr) are not supported; \
+             Windows 7 uses the uppercase HIBR signature",
+        )),
+        b"wake" | b"WAKE" => Err(VolatilityError::layer(
+            layer,
+            "The hibernation file is in an invalid wake state and is not readable",
         )),
         _ => Err(VolatilityError::layer(
             layer,
@@ -206,6 +265,9 @@ fn parse_layout(
     layout: Layout,
 ) -> Option<(Header, Vec<CompressionSet>, Vec<Run>)> {
     let page_size = read_u32(header, PAGE_SIZE_OFFSET)?;
+    if page_size as u64 != PAGE_SIZE {
+        return None;
+    }
     let system_time = {
         let low = read_u32(header, SYSTEM_TIME_OFFSET)? as u64;
         let high = read_u32(header, SYSTEM_TIME_OFFSET + 4)? as u64;
@@ -256,12 +318,14 @@ fn parse_layout(
         runs.sort_unstable_by_key(|run| run.offset);
         let header = Header {
             layout,
+            signature: "HIBR",
             page_size,
             system_time,
             boot_pages,
             first_boot_page,
             kernel_pages,
             first_kernel_page,
+            legacy: None,
         };
         return Some((header, sets, runs));
     }
@@ -381,7 +445,293 @@ fn read_section(
     Ok(())
 }
 
-/// A layer mapping physical memory through a modern Windows hibernation file.
+/// The offsets of a Windows 7 header's page size, save time and first range
+/// table page, or None for a modern layout.
+fn legacy_offsets(layout: Layout) -> Option<(usize, usize, usize)> {
+    match layout {
+        Layout::Windows7x64 => Some((
+            LEGACY_X64_PAGE_SIZE_OFFSET,
+            LEGACY_X64_SYSTEM_TIME_OFFSET,
+            LEGACY_X64_FIRST_TABLE_PAGE_OFFSET,
+        )),
+        Layout::Windows7x86 => Some((
+            LEGACY_X86_PAGE_SIZE_OFFSET,
+            LEGACY_X86_SYSTEM_TIME_OFFSET,
+            LEGACY_X86_FIRST_TABLE_PAGE_OFFSET,
+        )),
+        _ => None,
+    }
+}
+
+/// How many bytes the base layer holds.
+fn layer_size(layers: &LayerContainer, base: &str) -> u64 {
+    layers
+        .get(base)
+        .map(|layer| layer.maximum_address().saturating_add(1))
+        .unwrap_or(0)
+}
+
+/// Read a Windows 7 header and its range-table chain.
+///
+/// Returns None when the header's page size is not the 4096 bytes every
+/// supported file uses or names no range table, so the next candidate can be
+/// tried. A header that does name a Windows 7 layout is validated strictly.
+fn parse_legacy(
+    layers: &LayerContainer,
+    base: &str,
+    header: &[u8],
+    layout: Layout,
+) -> Result<Option<(Header, Vec<CompressionSet>, Vec<Run>)>> {
+    let malformed = |message: &str| VolatilityError::layer(base, message.to_string());
+    let Some((page_size_at, time_at, table_at)) = legacy_offsets(layout) else {
+        return Ok(None);
+    };
+    let Some(page_size) = read_u32(header, page_size_at) else {
+        return Ok(None);
+    };
+    if page_size as u64 != PAGE_SIZE {
+        return Ok(None);
+    }
+    let Some(system_time) = read_u64(header, time_at) else {
+        return Ok(None);
+    };
+    let first_table_page = match layout {
+        Layout::Windows7x64 => read_u64(header, table_at),
+        Layout::Windows7x86 => read_u32(header, table_at).map(u64::from),
+        _ => None,
+    };
+    let Some(first_table_page) = first_table_page else {
+        return Ok(None);
+    };
+    if first_table_page == 0 {
+        return Ok(None);
+    }
+
+    let end_of_file = layer_size(layers, base);
+    let file_pages = end_of_file / PAGE_SIZE;
+    let mut sets = Vec::new();
+    let mut runs = Vec::new();
+    let mut visited = HashSet::new();
+    let mut table_page = first_table_page;
+    let mut range_tables = 0usize;
+
+    loop {
+        if !visited.insert(table_page) {
+            return Err(malformed("A hibernation range table chain loops"));
+        }
+        range_tables += 1;
+        if range_tables as u64 > file_pages {
+            return Err(malformed("A hibernation range table chain is too long"));
+        }
+        let table_offset = table_page
+            .checked_mul(PAGE_SIZE)
+            .ok_or_else(|| malformed("A hibernation range table page is out of range"))?;
+        let table_end = table_offset
+            .checked_add(PAGE_SIZE)
+            .ok_or_else(|| malformed("A hibernation range table page is out of range"))?;
+        if table_end > end_of_file {
+            return Err(malformed("A hibernation range table lies outside the file"));
+        }
+        let table = layers
+            .read(base, table_offset, PAGE_SIZE as usize, false)
+            .map_err(|_| malformed("A hibernation range table lies outside the file"))?;
+
+        let (next_table, entry_count, entries_offset, entry_size, max_entries) = match layout {
+            Layout::Windows7x64 => (
+                read_u64(&table, 0x00).unwrap_or(0),
+                read_u32(&table, 0x08).unwrap_or(0) as u64,
+                LEGACY_X64_ENTRIES_OFFSET,
+                LEGACY_X64_ENTRY_SIZE,
+                LEGACY_X64_MAX_ENTRIES,
+            ),
+            Layout::Windows7x86 => (
+                read_u32(&table, 0x00).unwrap_or(0) as u64,
+                read_u32(&table, 0x04).unwrap_or(0) as u64,
+                LEGACY_X86_ENTRIES_OFFSET,
+                LEGACY_X86_ENTRY_SIZE,
+                LEGACY_X86_MAX_ENTRIES,
+            ),
+            _ => return Ok(None),
+        };
+        if entry_count == 0 || entry_count > max_entries {
+            return Err(malformed(
+                "A hibernation range table describes an invalid number of ranges",
+            ));
+        }
+        if next_table != 0 && entry_count != max_entries {
+            return Err(malformed(
+                "A hibernation range table followed by another is not full",
+            ));
+        }
+
+        let mut entries = Vec::with_capacity(entry_count as usize);
+        let mut remaining_pages = 0u64;
+        for index in 0..entry_count as usize {
+            let at = entries_offset + index * entry_size;
+            let (start, end) = match layout {
+                Layout::Windows7x64 => (
+                    read_u64(&table, at).unwrap_or(0),
+                    read_u64(&table, at + 8).unwrap_or(0),
+                ),
+                _ => (
+                    read_u32(&table, at).unwrap_or(0) as u64,
+                    read_u32(&table, at + 4).unwrap_or(0) as u64,
+                ),
+            };
+            if end <= start {
+                return Err(malformed("A hibernation range ends before it starts"));
+            }
+            remaining_pages = remaining_pages
+                .checked_add(end - start)
+                .ok_or_else(|| malformed("A hibernation range table describes too many pages"))?;
+            entries.push((start, end));
+        }
+
+        if next_table != 0 {
+            let next_offset = next_table
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| malformed("A hibernation range table page is out of range"))?;
+            let next_end = next_offset
+                .checked_add(PAGE_SIZE)
+                .ok_or_else(|| malformed("A hibernation range table page is out of range"))?;
+            if next_end > end_of_file {
+                return Err(malformed("A hibernation range table lies outside the file"));
+            }
+            if visited.contains(&next_table) {
+                return Err(malformed("A hibernation range table chain loops"));
+            }
+        }
+
+        // Blocks follow the table page one after another, and their stored
+        // pages are the table's ranges flattened in entry order and cut into
+        // groups of at most sixteen pages.
+        let mut block_offset = table_offset
+            .checked_add(PAGE_SIZE)
+            .ok_or_else(|| malformed("A hibernation range table's blocks are out of range"))?;
+        let mut entry_index = 0usize;
+        let mut entry_consumed = 0u64;
+        while remaining_pages > 0 {
+            let expected_pages = remaining_pages.min(XPRESS_MAX_PAGES);
+            let mut segments: Vec<(u64, u64)> = Vec::new();
+            let mut needed = expected_pages;
+            while needed > 0 {
+                let Some(&(start, end)) = entries.get(entry_index) else {
+                    return Err(malformed("A hibernation range table ends early"));
+                };
+                let available = (end - start) - entry_consumed;
+                let take = available.min(needed);
+                let physical_start = start
+                    .checked_add(entry_consumed)
+                    .ok_or_else(|| malformed("A hibernation range starts out of range"))?;
+                segments.push((physical_start, take));
+                entry_consumed += take;
+                needed -= take;
+                if entry_consumed == end - start {
+                    entry_index += 1;
+                    entry_consumed = 0;
+                }
+            }
+
+            let data_offset = block_offset
+                .checked_add(XPRESS_BLOCK_HEADER_SIZE)
+                .ok_or_else(|| malformed("A hibernation block is out of range"))?;
+            if data_offset > end_of_file {
+                return Err(malformed("A hibernation block lies outside the file"));
+            }
+            let block = layers
+                .read(base, block_offset, XPRESS_BLOCK_HEADER_SIZE as usize, false)
+                .map_err(|_| malformed("A hibernation block lies outside the file"))?;
+            if block.get(..8) != Some(XPRESS_MAGIC) {
+                return Err(malformed(
+                    "A hibernation block does not open with the Xpress signature",
+                ));
+            }
+            let word = read_u32(&block, 0x08)
+                .ok_or_else(|| malformed("A hibernation block header is incomplete"))?;
+            let header_pages = (word & 0x3FF) as u64 + 1;
+            if header_pages == 0 || header_pages > XPRESS_MAX_PAGES {
+                return Err(malformed(
+                    "A hibernation block describes an invalid number of pages",
+                ));
+            }
+            if header_pages < expected_pages {
+                return Err(malformed(
+                    "A hibernation block holds fewer pages than its range table describes",
+                ));
+            }
+            let stored_actual = ((word >> 10) as u64) + 1;
+            let stored_aligned = (stored_actual + 7) & !7;
+            let data_end = data_offset
+                .checked_add(stored_aligned)
+                .ok_or_else(|| malformed("A hibernation block lies out of range"))?;
+            if data_end > end_of_file {
+                return Err(malformed(
+                    "A hibernation block runs past the end of the file",
+                ));
+            }
+            let decoded_len = expected_pages
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| malformed("A hibernation block's decoded size is out of range"))?;
+            let block_len = header_pages
+                .checked_mul(PAGE_SIZE)
+                .ok_or_else(|| malformed("A hibernation block's decoded size is out of range"))?;
+            let codec = if stored_actual == block_len {
+                Codec::Raw
+            } else {
+                Codec::PlainLz77
+            };
+            let set_index = sets.len();
+            sets.push(CompressionSet {
+                stored: data_offset,
+                stored_len: stored_actual,
+                decoded_len,
+                codec,
+            });
+            let mut position = 0u64;
+            for (physical_start, page_count) in segments {
+                let offset = physical_start
+                    .checked_mul(PAGE_SIZE)
+                    .ok_or_else(|| malformed("A hibernation range's pages are out of range"))?;
+                let length = page_count
+                    .checked_mul(PAGE_SIZE)
+                    .ok_or_else(|| malformed("A hibernation range's pages are out of range"))?;
+                runs.push(Run {
+                    offset,
+                    length,
+                    set: set_index,
+                    position,
+                });
+                position += length;
+            }
+            block_offset = data_end;
+            remaining_pages -= expected_pages;
+        }
+
+        if next_table == 0 {
+            break;
+        }
+        table_page = next_table;
+    }
+
+    runs.sort_unstable_by_key(|run| run.offset);
+    let header = Header {
+        layout,
+        signature: "HIBR",
+        page_size,
+        system_time,
+        boot_pages: 0,
+        first_boot_page: 0,
+        kernel_pages: 0,
+        first_kernel_page: 0,
+        legacy: Some(LegacyHeader {
+            first_table_page,
+            range_tables,
+        }),
+    };
+    Ok(Some((header, sets, runs)))
+}
+
+/// A layer mapping physical memory through a supported hibernation file.
 pub struct HiberLayer {
     name: String,
     base_layer: String,
@@ -412,20 +762,10 @@ impl HiberLayer {
                     "The file is too small to hold a hibernation header",
                 )
             })?;
-        let page_size = read_u32(&data, PAGE_SIZE_OFFSET).unwrap_or(0);
-        if page_size as u64 != PAGE_SIZE {
-            return Err(VolatilityError::layer(
-                &base_layer,
-                format!(
-                    "A {page_size}-byte hibernation page size is not supported; \
-                     only 4096-byte pages (64-bit Windows) are mapped"
-                ),
-            ));
-        }
-
         // The candidates are told apart by their kernel page counters: a
         // layout is accepted only when its boot and kernel chains agree with
-        // the header.
+        // the header. Windows 7 shares the uppercase signature, so its range
+        // table layout is only tried after every modern layout is ruled out.
         let layouts = [
             Layout::Windows10_1703,
             Layout::Windows8,
@@ -433,15 +773,64 @@ impl HiberLayer {
             Layout::Windows10_1607,
             Layout::Windows11_24H2,
         ];
-        let parsed = layouts
+        let modern = layouts
             .into_iter()
             .find_map(|layout| parse_layout(layers, &base_layer, &data, layout));
-        let (header, sets, runs) = parsed.ok_or_else(|| {
-            VolatilityError::layer(
+        let parsed = if let Some(parsed) = modern {
+            Some(parsed)
+        } else {
+            let mut legacy_error = None;
+            let mut found = None;
+            for layout in [Layout::Windows7x64, Layout::Windows7x86] {
+                match parse_legacy(layers, &base_layer, &data, layout) {
+                    Ok(Some(parsed)) => {
+                        found = Some(parsed);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        if legacy_error.is_none() {
+                            legacy_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if found.is_some() {
+                found
+            } else {
+                // A file whose page size is none of the sizes the candidate
+                // headers can name gets a message that says so.
+                let modern_size = read_u32(&data, PAGE_SIZE_OFFSET).unwrap_or(0);
+                let legacy_x86_size = read_u32(&data, LEGACY_X86_PAGE_SIZE_OFFSET).unwrap_or(0);
+                if modern_size as u64 != PAGE_SIZE && legacy_x86_size as u64 != PAGE_SIZE {
+                    let page_size = if modern_size as u64 != PAGE_SIZE {
+                        modern_size
+                    } else {
+                        legacy_x86_size
+                    };
+                    return Err(VolatilityError::layer(
+                        &base_layer,
+                        format!(
+                            "A {page_size}-byte hibernation page size is not supported; \
+                             only 4096-byte pages are mapped"
+                        ),
+                    ));
+                }
+                if let Some(error) = legacy_error {
+                    return Err(error);
+                }
+                return Err(VolatilityError::layer(
+                    &base_layer,
+                    "No known hibernation layout matched the file's sections",
+                ));
+            }
+        };
+        let Some((header, sets, runs)) = parsed else {
+            return Err(VolatilityError::layer(
                 &base_layer,
                 "No known hibernation layout matched the file's sections",
-            )
-        })?;
+            ));
+        };
 
         let minimum_address = runs.iter().map(|run| run.offset).min().unwrap_or(0);
         let maximum_address = runs
@@ -1007,5 +1396,619 @@ mod tests {
             Ok(_) => panic!("a resuming hibernation file must not be read"),
         };
         assert!(error.to_string().contains("resuming state"));
+    }
+
+    /// A Windows 7 header page for a legacy layout.
+    fn legacy_header(
+        layout: Layout,
+        page_size: u32,
+        system_time: u64,
+        first_table_page: u64,
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; PAGE];
+        data[0..4].copy_from_slice(b"HIBR");
+        match layout {
+            Layout::Windows7x64 => {
+                data[LEGACY_X64_PAGE_SIZE_OFFSET..LEGACY_X64_PAGE_SIZE_OFFSET + 4]
+                    .copy_from_slice(&page_size.to_le_bytes());
+                data[LEGACY_X64_SYSTEM_TIME_OFFSET..LEGACY_X64_SYSTEM_TIME_OFFSET + 8]
+                    .copy_from_slice(&system_time.to_le_bytes());
+                data[LEGACY_X64_FIRST_TABLE_PAGE_OFFSET..LEGACY_X64_FIRST_TABLE_PAGE_OFFSET + 8]
+                    .copy_from_slice(&first_table_page.to_le_bytes());
+            }
+            Layout::Windows7x86 => {
+                data[LEGACY_X86_PAGE_SIZE_OFFSET..LEGACY_X86_PAGE_SIZE_OFFSET + 4]
+                    .copy_from_slice(&page_size.to_le_bytes());
+                data[LEGACY_X86_SYSTEM_TIME_OFFSET..LEGACY_X86_SYSTEM_TIME_OFFSET + 8]
+                    .copy_from_slice(&system_time.to_le_bytes());
+                data[LEGACY_X86_FIRST_TABLE_PAGE_OFFSET..LEGACY_X86_FIRST_TABLE_PAGE_OFFSET + 4]
+                    .copy_from_slice(&(first_table_page as u32).to_le_bytes());
+            }
+            _ => panic!("a legacy header needs a Windows 7 layout"),
+        }
+        data
+    }
+
+    /// One Windows 7 range table page listing each range in entry order.
+    fn range_table(layout: Layout, next_table: u64, entries: &[(u64, u64)]) -> Vec<u8> {
+        let mut page = vec![0u8; PAGE];
+        match layout {
+            Layout::Windows7x64 => {
+                page[0..8].copy_from_slice(&next_table.to_le_bytes());
+                page[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+                for (index, &(start, end)) in entries.iter().enumerate() {
+                    let at = LEGACY_X64_ENTRIES_OFFSET + index * LEGACY_X64_ENTRY_SIZE;
+                    page[at..at + 8].copy_from_slice(&start.to_le_bytes());
+                    page[at + 8..at + 16].copy_from_slice(&end.to_le_bytes());
+                }
+            }
+            Layout::Windows7x86 => {
+                page[0..4].copy_from_slice(&(next_table as u32).to_le_bytes());
+                page[4..8].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+                for (index, &(start, end)) in entries.iter().enumerate() {
+                    let at = LEGACY_X86_ENTRIES_OFFSET + index * LEGACY_X86_ENTRY_SIZE;
+                    page[at..at + 4].copy_from_slice(&(start as u32).to_le_bytes());
+                    page[at + 4..at + 8].copy_from_slice(&(end as u32).to_le_bytes());
+                }
+            }
+            _ => panic!("a range table needs a Windows 7 layout"),
+        }
+        page
+    }
+
+    /// A 0x20-byte Xpress block header followed by its stored bytes, padded
+    /// with zeroes to an eight-byte boundary.
+    fn xpress_block(pages: u32, stored: &[u8], raw: bool) -> Vec<u8> {
+        assert!(!stored.is_empty());
+        if raw {
+            assert_eq!(stored.len(), pages as usize * PAGE);
+        } else {
+            assert_ne!(stored.len(), pages as usize * PAGE);
+        }
+        let word = (pages - 1) | (((stored.len() as u32) - 1) << 10);
+        let mut block = vec![0u8; XPRESS_BLOCK_HEADER_SIZE as usize];
+        block[..8].copy_from_slice(XPRESS_MAGIC);
+        block[0x08..0x0C].copy_from_slice(&word.to_le_bytes());
+        block.extend_from_slice(stored);
+        while block.len() % 8 != 0 {
+            block.push(0);
+        }
+        block
+    }
+
+    /// Join byte pieces placed at absolute file offsets.
+    fn assemble(parts: &[(u64, &[u8])]) -> Vec<u8> {
+        let size = parts
+            .iter()
+            .map(|(at, bytes)| at + bytes.len() as u64)
+            .max()
+            .unwrap_or(0) as usize;
+        let mut file = vec![0u8; size];
+        for &(at, bytes) in parts {
+            let at = at as usize;
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        file
+    }
+
+    /// Deterministic contents for one physical page.
+    fn page_pattern(page: u64) -> Vec<u8> {
+        (0..PAGE)
+            .map(|i| ((page as usize * 7 + i) % 251) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn maps_windows7_x64_raw_ranges() {
+        let header = legacy_header(Layout::Windows7x64, PAGE as u32, 0x01DC_0000_5678, 6);
+        let table = range_table(Layout::Windows7x64, 0, &[(0x10, 0x12), (0x20, 0x21)]);
+        let page_10 = page_pattern(0x10);
+        let page_11 = page_pattern(0x11);
+        let page_20 = page_pattern(0x20);
+        let mut stored = Vec::new();
+        stored.extend_from_slice(&page_10);
+        stored.extend_from_slice(&page_11);
+        stored.extend_from_slice(&page_20);
+        let block = xpress_block(3, &stored, true);
+        let block_at = 7 * PAGE as u64;
+        let data = assemble(&[(0, &header), (6 * PAGE as u64, &table), (block_at, &block)]);
+        let layers = layers_with(data);
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+
+        let header = layer.header();
+        assert_eq!(header.layout, Layout::Windows7x64);
+        assert_eq!(header.layout.label(), "Windows 7 x64");
+        assert_eq!(header.signature, "HIBR");
+        assert_eq!(header.page_size, PAGE as u32);
+        assert_eq!(header.system_time, 0x01DC_0000_5678);
+        assert_eq!(header.boot_pages, 0);
+        assert_eq!(header.first_boot_page, 0);
+        assert_eq!(header.kernel_pages, 0);
+        assert_eq!(header.first_kernel_page, 0);
+        let legacy = header.legacy.expect("a Windows 7 header is legacy");
+        assert_eq!(legacy.first_table_page, 6);
+        assert_eq!(legacy.range_tables, 1);
+
+        assert_eq!(layer.page_count(), 3);
+        assert_eq!(layer.set_count(), 1);
+        assert_eq!(layer.minimum_address(), 0x10 * PAGE_SIZE);
+        assert_eq!(layer.maximum_address(), 0x21 * PAGE_SIZE - 1);
+        assert_eq!(
+            layer.mapped_regions(&layers),
+            vec![
+                (0x10 * PAGE_SIZE, 2 * PAGE_SIZE),
+                (0x20 * PAGE_SIZE, PAGE_SIZE),
+            ]
+        );
+
+        assert_eq!(
+            layer
+                .read(&layers, 0x10 * PAGE_SIZE, 2 * PAGE, false)
+                .unwrap(),
+            stored[..2 * PAGE].to_vec()
+        );
+        assert_eq!(
+            layer
+                .read(&layers, 0x10 * PAGE_SIZE + 5, 10, false)
+                .unwrap(),
+            page_10[5..15].to_vec()
+        );
+        assert_eq!(
+            layer.read(&layers, 0x11 * PAGE_SIZE - 4, 8, false).unwrap(),
+            stored[PAGE - 4..PAGE + 4].to_vec()
+        );
+        assert_eq!(
+            layer.read(&layers, 0x20 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_20
+        );
+        assert!(layer.read(&layers, 0x15 * PAGE_SIZE, 8, false).is_err());
+        assert_eq!(
+            layer.read(&layers, 0x15 * PAGE_SIZE, 8, true).unwrap(),
+            vec![0u8; 8]
+        );
+        assert!(!layer.is_valid(&layers, 0x15 * PAGE_SIZE, 1));
+        assert!(layer.is_valid(&layers, 0x10 * PAGE_SIZE, 2 * PAGE_SIZE));
+        assert!(!layer.is_valid(&layers, 0x12 * PAGE_SIZE, 2));
+
+        let entries = layer
+            .mapping(&layers, 0x10 * PAGE_SIZE + 4, 8, false)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].offset, 0x10 * PAGE_SIZE + 4);
+        assert_eq!(entries[0].size, 8);
+        assert_eq!(entries[0].mapped_offset, block_at + 0x20 + 4);
+        assert_eq!(entries[0].mapped_size, 8);
+        let second = layer
+            .mapping(&layers, 0x20 * PAGE_SIZE + 3, 0, false)
+            .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].size, 0);
+        assert_eq!(
+            second[0].mapped_offset,
+            block_at + 0x20 + 2 * PAGE as u64 + 3
+        );
+    }
+
+    #[test]
+    fn decompresses_a_windows7_plain_lz77_block() {
+        let original: Vec<u8> = (0..(2 * PAGE)).map(|i| b"ABCD"[i % 4]).collect();
+        let mut stream = Vec::new();
+        let flags: u32 = 1 << 27;
+        stream.extend_from_slice(&flags.to_le_bytes());
+        stream.extend_from_slice(b"ABCD");
+        stream.extend_from_slice(&0x001Fu16.to_le_bytes());
+        stream.push(0x0F);
+        stream.push(255);
+        stream.extend_from_slice(&((2 * PAGE - 4 - 3) as u16).to_le_bytes());
+
+        let header = legacy_header(Layout::Windows7x64, PAGE as u32, 0x1234, 6);
+        let table = range_table(Layout::Windows7x64, 0, &[(0x40, 0x42)]);
+        let block = xpress_block(2, &stream, false);
+        let block_at = 7 * PAGE as u64;
+        let data = assemble(&[(0, &header), (6 * PAGE as u64, &table), (block_at, &block)]);
+        let layers = layers_with(data);
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+
+        assert_eq!(layer.header().layout, Layout::Windows7x64);
+        assert_eq!(layer.header().legacy.unwrap().first_table_page, 6);
+        assert_eq!(layer.page_count(), 2);
+        assert_eq!(layer.set_count(), 1);
+        assert_eq!(
+            layer
+                .read(&layers, 0x40 * PAGE_SIZE, 2 * PAGE, false)
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            layer
+                .read(&layers, 0x40 * PAGE_SIZE + PAGE as u64 - 4, 8, false)
+                .unwrap(),
+            &original[PAGE - 4..PAGE + 4]
+        );
+        // Reading the set a second time uses the cached decompressed bytes.
+        assert_eq!(
+            layer.read(&layers, 0x41 * PAGE_SIZE, 16, false).unwrap(),
+            &original[PAGE..PAGE + 16]
+        );
+
+        let entries = layer
+            .mapping(&layers, 0x40 * PAGE_SIZE + 4, 8, false)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].offset, 0x40 * PAGE_SIZE + 4);
+        assert_eq!(entries[0].size, 8);
+        assert_eq!(entries[0].mapped_offset, block_at + 0x20);
+        assert_eq!(entries[0].mapped_size, stream.len() as u64);
+    }
+
+    #[test]
+    fn splits_a_windows7_range_across_blocks() {
+        let header = legacy_header(Layout::Windows7x64, PAGE as u32, 0x5678, 6);
+        let table = range_table(Layout::Windows7x64, 0, &[(0x100, 0x114)]);
+        let first_pages: Vec<u64> = (0x100..0x110).collect();
+        let second_pages: Vec<u64> = (0x110..0x114).collect();
+        let mut first_stored = Vec::new();
+        for page in &first_pages {
+            first_stored.extend_from_slice(&page_pattern(*page));
+        }
+        let mut second_stored = Vec::new();
+        for page in &second_pages {
+            second_stored.extend_from_slice(&page_pattern(*page));
+        }
+        let first_block = xpress_block(16, &first_stored, true);
+        let second_block = xpress_block(4, &second_stored, true);
+        let first_at = 7 * PAGE as u64;
+        let second_at = first_at + first_block.len() as u64;
+        assert_eq!(second_at, first_at + 0x20 + 16 * PAGE as u64);
+        let data = assemble(&[
+            (0, &header),
+            (6 * PAGE as u64, &table),
+            (first_at, &first_block),
+            (second_at, &second_block),
+        ]);
+        let layers = layers_with(data);
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+
+        assert_eq!(layer.page_count(), 20);
+        assert_eq!(layer.set_count(), 2);
+        assert_eq!(
+            layer.read(&layers, 0x100 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x100)
+        );
+        assert_eq!(
+            layer.read(&layers, 0x110 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x110)
+        );
+        assert_eq!(
+            layer.read(&layers, 0x113 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x113)
+        );
+        assert_eq!(
+            layer
+                .read(&layers, 0x110 * PAGE_SIZE - 4, 8, false)
+                .unwrap(),
+            [&page_pattern(0x10F)[PAGE - 4..], &page_pattern(0x110)[..4]].concat()
+        );
+        let entries = layer
+            .mapping(&layers, 0x110 * PAGE_SIZE + 4, 8, false)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].mapped_offset, second_at + 0x20 + 4);
+    }
+
+    #[test]
+    fn aligns_windows7_block_data_to_eight_bytes() {
+        let header = legacy_header(Layout::Windows7x64, PAGE as u32, 0x1234, 6);
+        // Seventeen pages: the first block covers sixteen of them and its
+        // compressed payload is fourteen bytes, padded to sixteen, so the
+        // second block begins after that padding.
+        let table = range_table(Layout::Windows7x64, 0, &[(0x60, 0x71)]);
+        let first_block = xpress_block(16, &[0xAAu8; 14], false);
+        assert_eq!(first_block.len(), 0x20 + 16);
+        let second_page = page_pattern(0x70);
+        let second_block = xpress_block(1, &second_page, true);
+        let first_at = 7 * PAGE as u64;
+        let second_at = first_at + first_block.len() as u64;
+        let data = assemble(&[
+            (0, &header),
+            (6 * PAGE as u64, &table),
+            (first_at, &first_block),
+            (second_at, &second_block),
+        ]);
+        let layers = layers_with(data);
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+        assert_eq!(layer.set_count(), 2);
+        assert_eq!(layer.page_count(), 17);
+        assert_eq!(
+            layer.read(&layers, 0x70 * PAGE_SIZE, PAGE, false).unwrap(),
+            second_page
+        );
+    }
+
+    #[test]
+    fn maps_windows7_x86_header_table_and_block() {
+        let header = legacy_header(Layout::Windows7x86, PAGE as u32, 0x01DC_0000_0ABC, 6);
+        // The x64 page-size offset holds the low time word, not 4096, so this
+        // header cannot be mistaken for x64. At the x64 table offset the page
+        // number is zero, and the x86 table's entry count would look wrong to
+        // the x64 parser.
+        assert_ne!(
+            read_u32(&header, LEGACY_X64_PAGE_SIZE_OFFSET),
+            Some(PAGE as u32)
+        );
+        let table = range_table(Layout::Windows7x86, 0, &[(0x30, 0x32)]);
+        let stored: Vec<u8> = [page_pattern(0x30), page_pattern(0x31)].concat();
+        let block = xpress_block(2, &stored, true);
+        let block_at = 7 * PAGE as u64;
+        let data = assemble(&[(0, &header), (6 * PAGE as u64, &table), (block_at, &block)]);
+        let layers = layers_with(data);
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+
+        let header = layer.header();
+        assert_eq!(header.layout, Layout::Windows7x86);
+        assert_eq!(header.layout.label(), "Windows 7 x86");
+        assert_eq!(header.signature, "HIBR");
+        assert_eq!(header.page_size, PAGE as u32);
+        assert_eq!(header.system_time, 0x01DC_0000_0ABC);
+        let legacy = header.legacy.expect("a Windows 7 header is legacy");
+        assert_eq!(legacy.first_table_page, 6);
+        assert_eq!(legacy.range_tables, 1);
+        assert_eq!(layer.page_count(), 2);
+        assert_eq!(layer.set_count(), 1);
+        assert_eq!(
+            layer.read(&layers, 0x30 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x30)
+        );
+        assert_eq!(
+            layer.read(&layers, 0x31 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x31)
+        );
+        let entries = layer.mapping(&layers, 0x30 * PAGE_SIZE, 0, false).unwrap();
+        assert_eq!(entries[0].mapped_offset, block_at + 0x20);
+    }
+
+    #[test]
+    fn follows_a_windows7_chain_of_range_tables() {
+        let header = legacy_header(Layout::Windows7x64, PAGE as u32, 0x9999, 6);
+        let entries: Vec<(u64, u64)> = (0..LEGACY_X64_MAX_ENTRIES)
+            .map(|index| (0x200 + index, 0x201 + index))
+            .collect();
+        let next_table_page = 263;
+        let first_table = range_table(Layout::Windows7x64, next_table_page, &entries);
+
+        // The full first table maps 255 pages in sixteen blocks: fifteen of
+        // sixteen pages and a final one of fifteen.
+        let mut blocks = Vec::new();
+        let mut remaining: usize = entries.len();
+        let mut next_page = 0x200u64;
+        while remaining > 0 {
+            let count = remaining.min(16);
+            let mut stored = Vec::new();
+            for page in next_page..next_page + count as u64 {
+                stored.extend_from_slice(&page_pattern(page));
+            }
+            blocks.extend_from_slice(&xpress_block(count as u32, &stored, true));
+            next_page += count as u64;
+            remaining -= count;
+        }
+        let blocks_at = 7 * PAGE as u64;
+        let second_table = range_table(Layout::Windows7x64, 0, &[(0x400, 0x402)]);
+        let second_table_at = next_table_page * PAGE as u64;
+        assert!(blocks_at + blocks.len() as u64 <= second_table_at);
+        let second_stored: Vec<u8> = [page_pattern(0x400), page_pattern(0x401)].concat();
+        let second_block = xpress_block(2, &second_stored, true);
+        let second_block_at = second_table_at + PAGE as u64;
+
+        let data = assemble(&[
+            (0, &header),
+            (6 * PAGE as u64, &first_table),
+            (blocks_at, &blocks),
+            (second_table_at, &second_table),
+            (second_block_at, &second_block),
+        ]);
+        let layers = layers_with(data);
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+
+        let legacy = layer.header().legacy.expect("a Windows 7 header is legacy");
+        assert_eq!(legacy.first_table_page, 6);
+        assert_eq!(legacy.range_tables, 2);
+        assert_eq!(layer.page_count(), 257);
+        assert_eq!(layer.set_count(), 17);
+        assert_eq!(
+            layer.read(&layers, 0x200 * PAGE_SIZE, 8, false).unwrap(),
+            &page_pattern(0x200)[..8]
+        );
+        assert_eq!(
+            layer.read(&layers, 0x2FE * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x2FE)
+        );
+        assert_eq!(
+            layer.read(&layers, 0x400 * PAGE_SIZE, PAGE, false).unwrap(),
+            page_pattern(0x400)
+        );
+        assert_eq!(
+            layer.mapped_regions(&layers),
+            vec![
+                (0x200 * PAGE_SIZE, 255 * PAGE_SIZE),
+                (0x400 * PAGE_SIZE, 2 * PAGE_SIZE),
+            ]
+        );
+        let entries = layer.mapping(&layers, 0x400 * PAGE_SIZE, 1, false).unwrap();
+        assert_eq!(entries[0].mapped_offset, second_block_at + 0x20);
+    }
+
+    #[test]
+    fn detects_signatures_and_reports_unsupported_legacy_state() {
+        for magic in [b"hibr", b"wake", b"WAKE"] {
+            let mut data = vec![0u8; PAGE];
+            data[..4].copy_from_slice(magic);
+            let layers = layers_with(data);
+            let error = HiberLayer::build(&layers, "hiber", "base")
+                .err()
+                .expect("an unsupported signature must be refused");
+            let message = error.to_string();
+            if magic == b"hibr" {
+                assert!(message.contains("XP/2003"), "message was {message}");
+                assert!(message.contains("Windows 7"), "message was {message}");
+            } else {
+                assert!(message.contains("wake state"), "message was {message}");
+            }
+        }
+
+        let mut data = vec![0u8; PAGE];
+        data[..4].copy_from_slice(b"NOPE");
+        let layers = layers_with(data);
+        let error = HiberLayer::build(&layers, "hiber", "base")
+            .err()
+            .expect("an unknown signature must be refused");
+        assert!(error.to_string().contains("No hibernation file signature"));
+
+        // A modern header is still claimed by its modern layout, not legacy.
+        let boot = set(0x10, 2, &vec![0u8; 2 * PAGE], false);
+        let kernel = set(0x20, 1, &vec![0u8; PAGE], false);
+        let layers = layers_with(image(&header(2, 1, 4), &boot, &kernel, 4));
+        let layer = HiberLayer::build(&layers, "hiber", "base").unwrap();
+        assert_eq!(layer.header().layout, Layout::Windows10_1703);
+        assert_eq!(layer.header().signature, "HIBR");
+        assert!(layer.header().legacy.is_none());
+    }
+
+    #[test]
+    fn refuses_malformed_windows7_files_without_panicking() {
+        let valid_header = legacy_header(Layout::Windows7x64, PAGE as u32, 0x1234, 6);
+        let table_at = 6 * PAGE as u64;
+        let block_at = 7 * PAGE as u64;
+        let one_page = page_pattern(0x10);
+
+        let assert_err = |data: Vec<u8>| {
+            let layers = layers_with(data);
+            assert!(
+                HiberLayer::build(&layers, "hiber", "base").is_err(),
+                "a malformed Windows 7 file must be refused"
+            );
+        };
+
+        // Truncated header and truncated range table.
+        assert_err(b"HIBR".to_vec());
+        let mut short_table = vec![0u8; table_at as usize + 100];
+        short_table[..valid_header.len()].copy_from_slice(&valid_header);
+        assert_err(short_table);
+        let mut short_header = vec![0u8; 0x30];
+        short_header[..4].copy_from_slice(b"HIBR");
+        assert_err(short_header);
+
+        // Range table outside the file, and a zero first table page.
+        let missing_table = assemble(&[(0, &valid_header)]);
+        assert_err(missing_table);
+        let mut zero_first = valid_header.clone();
+        zero_first[LEGACY_X64_FIRST_TABLE_PAGE_OFFSET..LEGACY_X64_FIRST_TABLE_PAGE_OFFSET + 8]
+            .copy_from_slice(&0u64.to_le_bytes());
+        assert_err(assemble(&[(0, &zero_first)]));
+
+        // Entry counts of zero, above the format's maximum, and a short table
+        // that nevertheless names a next table.
+        let empty_table = range_table(Layout::Windows7x64, 0, &[]);
+        assert_err(assemble(&[(0, &valid_header), (table_at, &empty_table)]));
+        let mut too_many = range_table(Layout::Windows7x64, 0, &[(0x10, 0x11)]);
+        too_many[8..12].copy_from_slice(&(LEGACY_X64_MAX_ENTRIES as u32 + 1).to_le_bytes());
+        assert_err(assemble(&[(0, &valid_header), (table_at, &too_many)]));
+        let short_non_final = range_table(Layout::Windows7x64, 10, &[(0x10, 0x11)]);
+        assert_err(assemble(&[
+            (0, &valid_header),
+            (table_at, &short_non_final),
+        ]));
+
+        // Ranges that end at or before where they start.
+        for entries in [[(0x10u64, 0x10u64)], [(0x11, 0x10)]] {
+            let table = range_table(Layout::Windows7x64, 0, &entries);
+            assert_err(assemble(&[
+                (0, &valid_header),
+                (table_at, &table),
+                (block_at, &xpress_block(1, &one_page, true)),
+            ]));
+        }
+
+        // A table that points back at itself: a cycle in the chain. The
+        // table is full because it is not the last one.
+        let full_entries: Vec<(u64, u64)> = (0..LEGACY_X64_MAX_ENTRIES)
+            .map(|index| (0x200 + index, 0x201 + index))
+            .collect();
+        let cyclic_table = range_table(Layout::Windows7x64, 6, &full_entries);
+        assert_err(assemble(&[(0, &valid_header), (table_at, &cyclic_table)]));
+
+        // Valid table with malformed blocks: wrong magic, header cut short,
+        // data past EOF, and alignment padding past EOF.
+        let one_page_table = range_table(Layout::Windows7x64, 0, &[(0x10, 0x11)]);
+        let valid_block = xpress_block(1, &one_page, true);
+        let mut bad_magic = valid_block.clone();
+        bad_magic[0] = b'X';
+        assert_err(assemble(&[
+            (0, &valid_header),
+            (table_at, &one_page_table),
+            (block_at, &bad_magic),
+        ]));
+        assert_err(assemble(&[
+            (0, &valid_header),
+            (table_at, &one_page_table),
+            (block_at, &valid_block[..8]),
+        ]));
+        let mut truncated = assemble(&[
+            (0, &valid_header),
+            (table_at, &one_page_table),
+            (block_at, &valid_block),
+        ]);
+        truncated.truncate(block_at as usize + 0x20 + 10);
+        assert_err(truncated);
+        // A one-byte compressed payload occupies eight aligned bytes; ending
+        // the file inside that alignment must be rejected.
+        let mut short_aligned = assemble(&[
+            (0, &valid_header),
+            (table_at, &one_page_table),
+            (block_at, &xpress_block(1, &[0xAA], false)),
+        ]);
+        short_aligned.truncate(block_at as usize + 0x20 + 4);
+        assert_err(short_aligned);
+
+        // Block page count over the maximum of sixteen, and a block whose
+        // header claims fewer pages than the range table describes.
+        let too_many_pages = xpress_block(17, &[0xAAu8; 32], false);
+        assert_err(assemble(&[
+            (0, &valid_header),
+            (table_at, &one_page_table),
+            (block_at, &too_many_pages),
+        ]));
+        let two_page_table = range_table(Layout::Windows7x64, 0, &[(0x10, 0x12)]);
+        let short_block = xpress_block(1, &one_page, true);
+        assert_err(assemble(&[
+            (0, &valid_header),
+            (table_at, &two_page_table),
+            (block_at, &short_block),
+        ]));
+
+        // Unsupported page sizes: 2048 bytes at the x64 offset and at the x86
+        // offset are both refused.
+        let mut small_pages = valid_header.clone();
+        small_pages[LEGACY_X64_PAGE_SIZE_OFFSET..LEGACY_X64_PAGE_SIZE_OFFSET + 4]
+            .copy_from_slice(&(PAGE as u32 / 2).to_le_bytes());
+        let data = assemble(&[
+            (0, &small_pages),
+            (table_at, &one_page_table),
+            (block_at, &valid_block),
+        ]);
+        let layers = layers_with(data);
+        let error = HiberLayer::build(&layers, "hiber", "base")
+            .err()
+            .expect("a 2048-byte page size must be refused");
+        assert!(error.to_string().contains("page size"));
+
+        let x86_small_pages = legacy_header(Layout::Windows7x86, PAGE as u32 / 2, 0x1234, 6);
+        assert_err(assemble(&[(0, &x86_small_pages)]));
+
+        // The x86 format allows at most 511 entries; 512 is invalid even when
+        // the table is the last one.
+        let mut x86_too_many = range_table(Layout::Windows7x86, 0, &[(0x30, 0x31)]);
+        x86_too_many[4..8].copy_from_slice(&(LEGACY_X86_MAX_ENTRIES as u32 + 1).to_le_bytes());
+        let x86_header = legacy_header(Layout::Windows7x86, PAGE as u32, 0x1234, 6);
+        assert_err(assemble(&[(0, &x86_header), (table_at, &x86_too_many)]));
     }
 }
