@@ -195,6 +195,21 @@ fn stack_vmware(layers: &LayerContainer, name: &str, base: &str) -> Result<Arc<d
         .ok_or_else(|| VolatilityError::layer(base, "VMware requires a file-backed layer"))?;
 
     let location = file_layer.location();
+    // The metadata file itself is not a `.vmem` with a companion next to it,
+    // even when its extension is one of the companion extensions. Treating it
+    // as its own metadata would build a layer over the wrong layout.
+    if location
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("vmss") || extension.eq_ignore_ascii_case("vmsn")
+        })
+    {
+        return Err(VolatilityError::layer(
+            base,
+            "VMware metadata file is not a memory layer",
+        ));
+    }
     let mut meta_path = None;
     for extension in ["vmss", "vmsn"] {
         let candidate = location.with_extension(extension);
@@ -240,6 +255,40 @@ mod tests {
         // With nothing to stack, the file layer is the memory the plugins
         // read, and it takes the name upstream gives that layer.
         assert_eq!(result.top_layer, "memory_layer");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_vmware_metadata_file_does_not_stack_as_its_own_companion() {
+        // A minimal but valid metadata file: one `memory` group whose three
+        // region tags map a single page. If it were treated as a `.vmem` with
+        // itself as its `.vmss`, a VmwareLayer would be stacked on top.
+        let mut data = vec![0u8; 12 + 80];
+        data[0..4].copy_from_slice(&[0xD1, 0xBA, 0xD1, 0xBA]);
+        data[8..12].copy_from_slice(&1u32.to_le_bytes());
+        data[12..18].copy_from_slice(b"memory");
+        let tags_offset = data.len() as u64;
+        data[12 + 64..12 + 72].copy_from_slice(&tags_offset.to_le_bytes());
+        let mut push_tag = |flags: u8, name: &str, indices: &[u32], value: &[u8]| {
+            data.push(flags);
+            data.push(name.len() as u8);
+            data.extend_from_slice(name.as_bytes());
+            for index in indices {
+                data.extend_from_slice(&index.to_le_bytes());
+            }
+            data.extend_from_slice(value);
+        };
+        push_tag(0, "regionsCount", &[], &1u32.to_le_bytes());
+        push_tag(0x40, "regionPPN", &[0], &1u32.to_le_bytes());
+        push_tag(0x40, "regionPageNum", &[0], &1u32.to_le_bytes());
+        push_tag(0x40, "regionSize", &[0], &1u32.to_le_bytes());
+        data.extend_from_slice(&[0, 0]);
+
+        let path = scratch_file("image.vmss", &data);
+        let layers = LayerContainer::new();
+        let result = stack_image(&layers, &path).unwrap();
+        assert_eq!(result.created, vec!["memory_layer".to_string()]);
+        assert_eq!(layers.get(&result.top_layer).unwrap().kind(), "FileLayer");
         std::fs::remove_file(&path).ok();
     }
 

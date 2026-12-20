@@ -1228,6 +1228,36 @@ const EXPECTED: &[(&str, &[&str])] = &[
         ],
     ),
     ("windows.raw2dmp.Raw2Dmp", &["Status"]),
+    (
+        "windows.vboxinfo.VBoxInfo",
+        &[
+            "Magic",
+            "Format",
+            "Major",
+            "Minor",
+            "Build",
+            "Revision",
+            "CPUs",
+            "FileOffset",
+            "Memory Offset",
+            "Size",
+        ],
+    ),
+    (
+        "windows.vmwareinfo.VMwareInfo",
+        &[
+            "Magic",
+            "Version",
+            "GroupCount",
+            "File Offset",
+            "PhysMem Offset",
+            "Size",
+            "DataOffset",
+            "DataSize",
+            "Name",
+            "Value",
+        ],
+    ),
 ];
 
 #[test]

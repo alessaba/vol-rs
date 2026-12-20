@@ -175,6 +175,8 @@ keeps them:
 | `notepad` | `windows.notepad.Notepad` extracts text from running `notepad.exe` processes. On XP/2003 x86 it walks the process heap when the kernel symbols describe it; otherwise it scans private read/write VADs for plausible UTF-16LE runs, so results are candidate edit-buffer text rather than proof of the visible control. |
 | `evtlogs` | `windows.evtlogs.EvtLogs` recovers classic XP/2003 event-log records from `.evt` files mapped in `services.exe`, reporting TimeWritten, LogFile, ComputerName, SID, Source, EventID and EventType; `--save-evt` and `--dump-dir` also write raw `.evt` and pipe-delimited text dumps. |
 | `raw2dmp` | `windows.raw2dmp.Raw2Dmp` converts a physical memory image into a full WinDbg crash dump (x86 or x64) using the kernel's DTB, KDBG, `_DBGKD_GET_VERSION64` and physical memory runs. The dump is accepted by the crash layer; on 64-bit Windows 8+ kernels whose KDBG is encoded by default the block cannot be read and conversion is refused, and KPCR context segment patching is not performed. |
+| `vboxinfo` | `windows.vboxinfo.VBoxInfo` reads the `VBCORE` ELF note descriptor in VirtualBox ELF core dumps and lists the format magic and version, VirtualBox version and revision, CPU count and each `PT_LOAD` memory run. Both ELF32 and ELF64 little-endian cores are read. |
+| `vmwareinfo` | `windows.vmwareinfo.VMwareInfo` reads VMware VMSS/VMSN metadata, both paired with a `.vmem` and opened directly, and reports the header, memory runs and every group/tag with its offset, size and integer value. `--dump-dir` writes the `MKSVMX/imageData` screenshot tag to `screenshot.png`. |
 
 Paged-out pages can be read from swap files supplied with
 `--single-swap-locations`. The page-file number, allocated and swizzle bit
@@ -185,8 +187,8 @@ absent. When a kernel uses the swizzle bit but the mask cannot be read,
 unswizzled 64-bit entries are left unresolved rather than read from the wrong
 offset. Reads inside a swapped page keep their offset within the page.
 
-Not carried over yet: `vboxinfo`, `vmwareinfo`, `hpakinfo`,
-`win10cookie`, and the HPAK and FireWire address spaces.
+Not carried over yet: `hpakinfo`, `win10cookie`, and the HPAK and FireWire
+address spaces.
 
 ## Not reproducible
 

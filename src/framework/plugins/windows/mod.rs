@@ -71,6 +71,8 @@ pub mod notepad;
 pub mod vadyarascan;
 pub mod raw2dmp;
 pub mod evtlogs;
+pub mod vboxinfo;
+pub mod vmwareinfo;
 
 use std::sync::Arc;
 
@@ -162,6 +164,8 @@ pub fn register(registry: &mut PluginRegistry) {
     registry.add(Arc::new(vadyarascan::VadYaraScan));
     registry.add(Arc::new(raw2dmp::Raw2Dmp));
     registry.add(Arc::new(evtlogs::EvtLogs));
+    registry.add(Arc::new(vboxinfo::VBoxInfo));
+    registry.add(Arc::new(vmwareinfo::VMwareInfo));
 }
 
 use crate::error::{Result, VolatilityError};
