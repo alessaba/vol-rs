@@ -234,11 +234,39 @@ pub fn scan_for_tags(
         .collect())
 }
 
+/// Where a pool scan looks, when the caller asks for a layer or a range
+/// other than the default whole-image physical search.
+#[derive(Debug, Clone, Default)]
+pub struct PoolScanScope {
+    /// The layer to scan, instead of the physical layer beneath the kernel.
+    pub layer_name: Option<String>,
+    /// The first address to scan, instead of the start of the layer.
+    pub start: Option<u64>,
+    /// The number of bytes to scan, instead of the rest of the layer.
+    pub length: Option<u64>,
+}
+
 /// Scan for every object matching any of `constraints`.
 pub fn generate_pool_scan(
     context: &Arc<Context>,
     kernel: &Module,
     constraints: &[PoolConstraint],
+) -> Result<Vec<PoolHit>> {
+    generate_pool_scan_with_scope(context, kernel, constraints, &PoolScanScope::default())
+}
+
+/// Scan for every object matching any of `constraints`, in the layer and
+/// range the scope names.
+///
+/// A default scope is the same scan `generate_pool_scan` performs. A scan of
+/// the kernel's own layer is what the older pool scanners ask for with their
+/// `virtual` option, and a start and length narrow the search to part of
+/// whichever layer is scanned.
+pub fn generate_pool_scan_with_scope(
+    context: &Arc<Context>,
+    kernel: &Module,
+    constraints: &[PoolConstraint],
+    scope: &PoolScanScope,
 ) -> Result<Vec<PoolHit>> {
     let type_map = object_type_map(context, kernel);
     let cookie = header_cookie(context, kernel);
@@ -246,15 +274,24 @@ pub fn generate_pool_scan(
 
     // Windows 10 keeps its pools in the kernel's own address space. Earlier
     // versions are searched in physical memory, where the pools are contiguous.
-    let scan_layer = if is_windows_10(context, kernel) {
+    let default_layer = if is_windows_10(context, kernel) {
         kernel.layer_name.clone()
     } else {
         physical_beneath(context, &kernel.layer_name)
     };
+    let scan_layer = scope.layer_name.clone().unwrap_or(default_layer);
+    let sections = scope_sections(context, &scan_layer, scope);
     let alignment = if pointer_size(context, kernel) == 8 { 16 } else { 8 };
 
     let mut results = Vec::new();
-    for (constraint, header) in pool_scan(context, kernel, &scan_layer, constraints, alignment)? {
+    for (constraint, header) in pool_scan(
+        context,
+        kernel,
+        &scan_layer,
+        constraints,
+        alignment,
+        sections.as_deref(),
+    )? {
         for object in carve(context, kernel, &header, &constraint, top_down, alignment) {
             if constraint.object_type.is_some() && !constraint.skip_type_test {
                 match object_type_of(context, kernel, &object, &type_map, cookie) {
@@ -272,6 +309,23 @@ pub fn generate_pool_scan(
     Ok(results)
 }
 
+/// The section list a scope asks the scanner to search, when it gives one.
+fn scope_sections(
+    context: &Arc<Context>,
+    layer_name: &str,
+    scope: &PoolScanScope,
+) -> Option<Vec<(u64, u64)>> {
+    if scope.start.is_none() && scope.length.is_none() {
+        return None;
+    }
+    let layer = context.layers.get(layer_name).ok()?;
+    let start = scope.start.unwrap_or(layer.minimum_address());
+    let length = scope.length.unwrap_or_else(|| {
+        layer.maximum_address().saturating_sub(start).saturating_add(1)
+    });
+    Some(vec![(start, length)])
+}
+
 /// Find pool headers carrying any of the constraints' tags.
 fn pool_scan(
     context: &Arc<Context>,
@@ -279,6 +333,7 @@ fn pool_scan(
     layer_name: &str,
     constraints: &[PoolConstraint],
     alignment: u64,
+    sections: Option<&[(u64, u64)]>,
 ) -> Result<Vec<(PoolConstraint, Object)>> {
     let (header_name, vista) = pool_header_type(context, kernel)?;
     let header_type = context.symbol_space.get_type(&header_name)?;
@@ -296,7 +351,7 @@ fn pool_scan(
     let layer = context.layers.get(layer_name)?;
     let scanner = MultiStringScanner::new(by_tag.keys().cloned().collect())?;
     let mut hits: Vec<u64> = Vec::new();
-    scan_layer(layer.as_ref(), &context.layers, &scanner, None, |offset| {
+    scan_layer(layer.as_ref(), &context.layers, &scanner, sections, |offset| {
         hits.push(offset)
     })?;
 
@@ -458,9 +513,14 @@ fn carve(
 
     // A structure that is not an executive object simply follows the header.
     if constraint.object_type.is_none() {
-        return vec![context
+        let object = context
             .object_from_template(body_type, &layer, start)
-            .with_native_layer(&kernel.layer_name)];
+            .with_native_layer(&kernel.layer_name);
+        let valid = match constraint.validator {
+            Some(validator) => validator(&object),
+            None => true,
+        };
+        return if valid { vec![object] } else { Vec::new() };
     }
 
     let Ok(object_header_type) = context

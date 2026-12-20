@@ -779,31 +779,27 @@ impl HiberLayer {
         let parsed = if let Some(parsed) = modern {
             Some(parsed)
         } else {
-            let mut legacy_error = None;
             let mut found = None;
             for layout in [Layout::Windows7x64, Layout::Windows7x86] {
-                match parse_legacy(layers, &base_layer, &data, layout) {
-                    Ok(Some(parsed)) => {
-                        found = Some(parsed);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if legacy_error.is_none() {
-                            legacy_error = Some(error);
-                        }
-                    }
+                if let Ok(Some(parsed)) = parse_legacy(layers, &base_layer, &data, layout) {
+                    found = Some(parsed);
+                    break;
                 }
             }
             if found.is_some() {
                 found
             } else {
                 // A file whose page size is none of the sizes the candidate
-                // headers can name gets a message that says so.
+                // headers can name gets a message that says so. The x86
+                // header's page size sits four bytes earlier than the modern
+                // and x64 offsets, so prefer whichever field looks like a
+                // real page size rather than blindly trusting the x64 offset.
                 let modern_size = read_u32(&data, PAGE_SIZE_OFFSET).unwrap_or(0);
                 let legacy_x86_size = read_u32(&data, LEGACY_X86_PAGE_SIZE_OFFSET).unwrap_or(0);
                 if modern_size as u64 != PAGE_SIZE && legacy_x86_size as u64 != PAGE_SIZE {
-                    let page_size = if modern_size as u64 != PAGE_SIZE {
+                    let plausible =
+                        |size: u32| size.is_power_of_two() && (512..=65536).contains(&size);
+                    let page_size = if plausible(modern_size) || !plausible(legacy_x86_size) {
                         modern_size
                     } else {
                         legacy_x86_size
@@ -815,9 +811,6 @@ impl HiberLayer {
                              only 4096-byte pages are mapped"
                         ),
                     ));
-                }
-                if let Some(error) = legacy_error {
-                    return Err(error);
                 }
                 return Err(VolatilityError::layer(
                     &base_layer,
@@ -2002,7 +1995,16 @@ mod tests {
         assert!(error.to_string().contains("page size"));
 
         let x86_small_pages = legacy_header(Layout::Windows7x86, PAGE as u32 / 2, 0x1234, 6);
-        assert_err(assemble(&[(0, &x86_small_pages)]));
+        let layers = layers_with(assemble(&[(0, &x86_small_pages)]));
+        let error = HiberLayer::build(&layers, "hiber", "base")
+            .err()
+            .expect("a 2048-byte x86 page size must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("2048-byte hibernation page size"),
+            "message was {error}"
+        );
 
         // The x86 format allows at most 511 entries; 512 is invalid even when
         // the table is the last one.

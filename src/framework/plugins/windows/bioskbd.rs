@@ -7,6 +7,9 @@
 //! still booted through the BIOS. Volatility 2's bioskbd did this and
 //! Volatility 3 has no equivalent; the layout is the standard PC BIOS data
 //! area.
+//!
+//! Written for this port from public format documentation and observed
+//! behavior; licensed under the Volatility Software License 1.0.
 
 use std::sync::Arc;
 

@@ -6,6 +6,9 @@
 //!
 //! The shell item parser here is written from the published Shell Item format
 //! specification (<https://github.com/libyal/libfwsi/blob/main/documentation/Windows%20Shell%20Item%20format.asciidoc>).
+//!
+//! Written for this port from public format documentation and observed
+//! behavior; licensed under the Volatility Software License 1.0.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -167,8 +170,17 @@ impl ShellItem {
     }
 
     /// The name this item contributes to a path, if any.
+    ///
+    /// Volatility 2 records no name for root folders, control panel items or
+    /// URIs, so they never feed a reconstructed path; volumes, network
+    /// locations and file entries do.
     pub fn path_component(&self) -> Option<&str> {
-        self.name.as_deref().filter(|name| !name.is_empty())
+        match self.kind {
+            ShellItemKind::Volume | ShellItemKind::FileEntry | ShellItemKind::Network => {
+                self.name.as_deref().filter(|name| !name.is_empty())
+            }
+            _ => None,
+        }
     }
 
     /// The FAT modification timestamp in the item header.
@@ -510,7 +522,9 @@ fn find_uri_string(item: &[u8], unicode: bool) -> Option<String> {
                     return Some(text);
                 }
             }
-            index += 2;
+            // Continue past the terminator or the non-printable unit so a long
+            // run is not rescanned from every even offset.
+            index = walk.saturating_add(2);
         }
     } else {
         let mut index = 6usize;
@@ -805,20 +819,31 @@ impl Walker<'_> {
             binary_values.entry(index).or_insert(value);
         }
 
-        let available: Vec<u32> = binary_values.keys().copied().collect();
+        // A subkey is still walked when the value supplying its path
+        // component is missing or unreadable, so a partly deleted key does not
+        // hide the entries below it.
+        let available: Vec<u32> = binary_values
+            .keys()
+            .chain(subkey_by_index.keys())
+            .copied()
+            .collect();
         for index in order_mru_indices(&mru_order, &available) {
-            let Some(value) = binary_values.get(&index) else {
-                continue;
-            };
             let saved = components.len();
-            if let Ok(data) = value.data(self.hive) {
-                let items = parse_shell_items(&data);
-                if !items.is_empty() {
-                    let (updated, rows) =
-                        rows_from_items(self.registry, &key.path, &last_write, components, &items);
-                    *components = updated;
-                    for row in rows {
-                        self.grid.push(0, row)?;
+            if let Some(value) = binary_values.get(&index) {
+                if let Ok(data) = value.data(self.hive) {
+                    let items = parse_shell_items(&data);
+                    if !items.is_empty() {
+                        let (updated, rows) = rows_from_items(
+                            self.registry,
+                            &key.path,
+                            &last_write,
+                            components,
+                            &items,
+                        );
+                        *components = updated;
+                        for row in rows {
+                            self.grid.push(0, row)?;
+                        }
                     }
                 }
             }
@@ -1121,7 +1146,7 @@ mod tests {
             parsed.guid.as_deref(),
             Some("20D04FE0-3AEA-1069-A2D8-08002B30309D")
         );
-        assert_eq!(parsed.path_component(), Some("My Computer"));
+        assert_eq!(parsed.path_component(), None);
 
         let unknown = build_root_item("12345678-1234-5678-9ABC-DEF011223344");
         let parsed = parse_shell_item(&unknown).unwrap();
@@ -1281,7 +1306,7 @@ mod tests {
             &base,
             &items,
         );
-        assert_eq!(components.len(), 4);
+        assert_eq!(components.len(), 3);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.len(), 9);
@@ -1297,19 +1322,13 @@ mod tests {
         );
         assert_eq!(row[6], Value::string("RO, ARC"));
         assert_eq!(row[7], Value::string("Secret File.txt"));
-        assert_eq!(
-            row[8],
-            Value::string("My Computer\\C:\\server\\share\\Secret File.txt")
-        );
+        assert_eq!(row[8], Value::string("C:\\server\\share\\Secret File.txt"));
 
         // Non-file items contribute components but never a row.
         let (components, rows) =
             rows_from_items("hive", "key", &Value::not_applicable(), &base, &items[..3]);
         assert!(rows.is_empty());
-        assert_eq!(
-            join_components(&components),
-            "My Computer\\C:\\server\\share"
-        );
+        assert_eq!(join_components(&components), "C:\\server\\share");
     }
 
     #[test]

@@ -915,6 +915,14 @@ const EXPECTED: &[(&str, &[&str])] = &[
         &["Offset", "Station", "Session", "Desktop", "Window", "Procedure", "Process", "PID"],
     ),
     (
+        "windows.clipboard.Clipboard",
+        &["Session", "WindowStation", "Format", "Handle", "Object", "Data"],
+    ),
+    (
+        "windows.notepad.Notepad",
+        &["Process", "PID", "Text"],
+    ),
+    (
         "windows.consoles.Consoles",
         &["PID", "Process", "ConsoleInfo", "Property", "Address", "Data"],
     ),
@@ -1092,6 +1100,38 @@ const EXPECTED: &[(&str, &[&str])] = &[
             "PID",
             "Owner",
             "Created",
+        ],
+    ),
+    (
+        "windows.connections.Connections",
+        &["Offset(V)", "LocalAddress", "RemoteAddress", "PID"],
+    ),
+    (
+        "windows.connscan.ConnScan",
+        &["Offset(P)", "LocalAddress", "RemoteAddress", "PID"],
+    ),
+    (
+        "windows.sockscan.SockScan",
+        &[
+            "Offset(P)",
+            "PID",
+            "Port",
+            "Proto",
+            "Protocol",
+            "Address",
+            "Create Time",
+        ],
+    ),
+    (
+        "windows.sockets.Sockets",
+        &[
+            "Offset(V)",
+            "PID",
+            "Port",
+            "Proto",
+            "Protocol",
+            "Address",
+            "Create Time",
         ],
     ),
     (

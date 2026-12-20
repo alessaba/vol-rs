@@ -1,0 +1,166 @@
+{
+  "metadata": {
+    "producer": {
+      "version": "0.0.1",
+      "name": "vol-rs-by-hand",
+      "datetime": "2026-12-20T00:00:00"
+    },
+    "format": "6.0.0"
+  },
+  "base_types": {
+    "unsigned char": {
+      "kind": "char",
+      "size": 1,
+      "signed": false,
+      "endian": "little"
+    },
+    "unsigned short": {
+      "kind": "int",
+      "size": 2,
+      "signed": false,
+      "endian": "little"
+    },
+    "unsigned be short": {
+      "kind": "int",
+      "size": 2,
+      "signed": false,
+      "endian": "big"
+    },
+    "unsigned long": {
+      "kind": "int",
+      "size": 4,
+      "signed": false,
+      "endian": "little"
+    },
+    "unsigned long long": {
+      "kind": "int",
+      "size": 8,
+      "signed": false,
+      "endian": "little"
+    },
+    "pointer": {
+      "kind": "int",
+      "size": 8,
+      "signed": false,
+      "endian": "little"
+    }
+  },
+  "user_types": {
+    "_TCPT_OBJECT": {
+      "kind": "struct",
+      "size": 40,
+      "fields": {
+        "Next": {
+          "offset": 0,
+          "type": {
+            "kind": "pointer",
+            "subtype": {
+              "kind": "struct",
+              "name": "_TCPT_OBJECT"
+            }
+          }
+        },
+        "RemoteIpAddress": {
+          "offset": 20,
+          "type": {
+            "kind": "array",
+            "count": 4,
+            "subtype": {
+              "kind": "base",
+              "name": "unsigned char"
+            }
+          }
+        },
+        "LocalIpAddress": {
+          "offset": 24,
+          "type": {
+            "kind": "array",
+            "count": 4,
+            "subtype": {
+              "kind": "base",
+              "name": "unsigned char"
+            }
+          }
+        },
+        "RemotePort": {
+          "offset": 28,
+          "type": {
+            "kind": "base",
+            "name": "unsigned be short"
+          }
+        },
+        "LocalPort": {
+          "offset": 30,
+          "type": {
+            "kind": "base",
+            "name": "unsigned be short"
+          }
+        },
+        "Pid": {
+          "offset": 32,
+          "type": {
+            "kind": "base",
+            "name": "unsigned long"
+          }
+        }
+      }
+    },
+    "_ADDRESS_OBJECT": {
+      "kind": "struct",
+      "size": 592,
+      "fields": {
+        "Next": {
+          "offset": 0,
+          "type": {
+            "kind": "pointer",
+            "subtype": {
+              "kind": "struct",
+              "name": "_ADDRESS_OBJECT"
+            }
+          }
+        },
+        "LocalIpAddress": {
+          "offset": 88,
+          "type": {
+            "kind": "array",
+            "count": 4,
+            "subtype": {
+              "kind": "base",
+              "name": "unsigned char"
+            }
+          }
+        },
+        "LocalPort": {
+          "offset": 92,
+          "type": {
+            "kind": "base",
+            "name": "unsigned be short"
+          }
+        },
+        "Protocol": {
+          "offset": 94,
+          "type": {
+            "kind": "base",
+            "name": "unsigned short"
+          }
+        },
+        "Pid": {
+          "offset": 568,
+          "type": {
+            "kind": "base",
+            "name": "unsigned long"
+          }
+        },
+        "CreateTime": {
+          "offset": 584,
+          "type": {
+            "kind": "base",
+            "name": "unsigned long long"
+          }
+        }
+      }
+    }
+  },
+  "enums": {},
+  "symbols": {}
+}

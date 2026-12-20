@@ -35,6 +35,10 @@ pub mod getservicesids;
 pub mod ssdt;
 pub mod kpcrs;
 pub mod netscan;
+pub mod connections;
+pub mod connscan;
+pub mod sockscan;
+pub mod sockets;
 pub mod callbacks;
 pub mod mftscan;
 pub mod svcscan;
@@ -62,6 +66,8 @@ pub mod objtypescan;
 pub mod bioskbd;
 pub mod iehistory;
 pub mod windowstations;
+pub mod clipboard;
+pub mod notepad;
 pub mod vadyarascan;
 
 use std::sync::Arc;
@@ -112,6 +118,10 @@ pub fn register(registry: &mut PluginRegistry) {
     registry.add(Arc::new(ssdt::Ssdt));
     registry.add(Arc::new(kpcrs::Kpcrs));
     registry.add(Arc::new(netscan::NetScan));
+    registry.add(Arc::new(connections::Connections));
+    registry.add(Arc::new(connscan::ConnScan));
+    registry.add(Arc::new(sockscan::SockScan));
+    registry.add(Arc::new(sockets::Sockets));
     registry.add(Arc::new(callbacks::Callbacks));
     registry.add(Arc::new(mftscan::MftScan));
     registry.add(Arc::new(mftscan::Ads));
@@ -145,6 +155,8 @@ pub fn register(registry: &mut PluginRegistry) {
     registry.add(Arc::new(windowstations::WindowStations));
     registry.add(Arc::new(windowstations::Desktops));
     registry.add(Arc::new(windowstations::Windows));
+    registry.add(Arc::new(clipboard::Clipboard));
+    registry.add(Arc::new(notepad::Notepad));
     registry.add(Arc::new(vadyarascan::VadYaraScan));
 }
 

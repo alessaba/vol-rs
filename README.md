@@ -169,13 +169,14 @@ keeps them:
 | `objtypescan` | `windows.objtypescan.ObjTypeScan` lists the kernel's `_OBJECT_TYPE` objects from its type table. |
 | `bioskbd` | `windows.bioskbd.BiosKbd` reads the BIOS keyboard buffer. |
 | `iehistory` | `windows.iehistory.IEHistory` recovers Internet Explorer cache and history records, with `--leak` and `--redr` for deleted and redirected ones. |
-| `shellbags` | `windows.registry.shellbags.ShellBags` rebuilds Explorer folder paths from the BagMRU keys in NTUSER.DAT and UsrClass.dat, following MRUListEx order and reporting each file entry's timestamps, attributes, short/Unicode names and full path. |
+| `shellbags` | `windows.registry.shellbags.ShellBags` rebuilds Explorer folder paths from the BagMRU keys in NTUSER.DAT and UsrClass.dat, following MRUListEx order and reporting each file entry's timestamps, attributes, short/Unicode names and full path. Legacy `Bags\ItemPos` records are not parsed yet. |
+| `connections`, `connscan`, `sockscan`, `sockets` | XP and Server 2003 network artifacts restored: `windows.connections.Connections` and `windows.sockets.Sockets` walk the active `tcpip.sys` tables, while `windows.connscan.ConnScan` and `windows.sockscan.SockScan` scan the `TCPT` and `TCPA` pools (with virtual/start/length scan options). The x86/x64 structure layouts ship as bundled ISF tables. |
+| `clipboard` | `windows.clipboard.Clipboard` reports each session's window-station clipboard formats and correlations with the `Uscb` `tagCLIPDATA` allocations found in the pool (small and big pools), reading the actual copied bytes. Uses the bundled x64 GUI tables with a Win11 24H2/25H2 layout fallback; x86 GUI sessions are not supported. |
+| `notepad` | `windows.notepad.Notepad` extracts text from running `notepad.exe` processes. On XP/2003 x86 it walks the process heap when the kernel symbols describe it; otherwise it scans private read/write VADs for plausible UTF-16LE runs, so results are candidate edit-buffer text rather than proof of the visible control. |
 
-Not carried over yet: the pagefile (swap) layer, the plugins that need win32k
-GUI types (`clipboard`, `notepad`), `evtlogs`, the XP-era
-network scanners (`connections`, `connscan`, `sockscan`, `sockets`),
-`vboxinfo`, `vmwareinfo`, `hpakinfo`, `raw2dmp`, `win10cookie`, and the
-HPAK and FireWire address spaces.
+Not carried over yet: the pagefile (swap) layer, `evtlogs`, `vboxinfo`,
+`vmwareinfo`, `hpakinfo`, `raw2dmp`, `win10cookie`, and the HPAK and
+FireWire address spaces.
 
 ## Not reproducible
 

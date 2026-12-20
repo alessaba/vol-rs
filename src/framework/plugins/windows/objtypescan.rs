@@ -6,6 +6,9 @@
 //! objtypescan recovered these by scanning pools for them; reading the table
 //! gives the same types without false positives, and Volatility 3 has no
 //! equivalent. This is written for this port from the kernel structure layout.
+//!
+//! Written for this port from public format documentation and observed
+//! behavior; licensed under the Volatility Software License 1.0.
 
 use std::sync::Arc;
 

@@ -7,6 +7,9 @@
 //! entries a redirect. The record layout follows the MSIE Cache File
 //! (index.dat) format documentation. Volatility 2's iehistory did this too,
 //! and this module brings the feature to this port.
+//!
+//! Written for this port from public format documentation and observed
+//! behavior; licensed under the Volatility Software License 1.0.
 
 use std::collections::HashSet;
 use std::sync::Arc;
